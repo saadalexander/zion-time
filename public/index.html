@@ -116,6 +116,36 @@
   .invoice td:nth-child(2) { text-align:left; color:var(--mut); }
   .inv-sum { margin-left:auto; width:300px; margin-top:14px; } .inv-sum div { display:flex; justify-content:space-between; padding:5px 6px; }
   .inv-sum .grand { border-top:2px solid var(--tx); font-weight:700; font-size:16px; margin-top:4px; padding-top:8px; }
+  /* phones and narrow windows */
+  @media (max-width: 760px) {
+    header { flex-wrap:wrap; gap:6px 10px; padding:8px 12px; }
+    header h1 { font-size:15px; margin:0; }
+    header .tabs { order:3; width:100%; display:flex; overflow-x:auto; }
+    header .tabs button { padding:6px 10px; white-space:nowrap; }
+    #meName { font-size:13px; }
+    .timer { flex-wrap:wrap; padding:10px 12px; gap:8px; }
+    .timer #desc { flex:1 1 calc(100% - 30px); font-size:16px; }
+    .timer #cat { flex:1 1 auto; min-width:0; max-width:calc(100% - 180px); }
+    .timer #clock { width:96px; font-size:18px; }
+    .timer #addPast { flex:1 1 100%; }
+    .chips { padding:8px 12px; flex-wrap:nowrap; overflow-x:auto; }
+    .chip { white-space:nowrap; flex:none; }
+    main { flex-direction:column; height:auto; }
+    .cal { flex:0 0 78vh; height:78vh; min-height:0; }
+    .calbar { flex-wrap:wrap; padding:8px 10px; }
+    .calbar .title { font-size:13px; }
+    #calHint { display:none; }
+    aside { width:auto; border-left:none; border-top:1px solid var(--line); }
+    .team { padding:12px; height:auto; }
+    .team table { display:block; overflow-x:auto; white-space:nowrap; }
+    .modal { width:auto; max-width:94vw; }
+    .help { padding:22px 14px 40px; }
+    .inv-tools, .invoice { border-radius:0; }
+    .invoice { padding:22px 16px; }
+    .inv-parties, .inv-head { flex-direction:column; gap:12px; }
+    .inv-head div[style] { text-align:left !important; }
+    .inv-sum { width:100%; }
+  }
   @media print {
     body > *:not(#invoiceBack) { display:none !important; }
     #invoiceBack { position:static; display:block !important; background:none; padding:0; }
@@ -389,6 +419,7 @@ const H = 3600e3, D = 24 * H, SNAP = 15 * 60e3;
 let cfg = { users: [], categories: [], profiles: {}, settings: {} }, entries = [], weeks = [], running = null, editing = null;
 let user = localStorage.zUser || '';
 let viewStart = startOfWeek(Date.now()), mode = 'week', teamWeek = startOfWeek(Date.now());
+if (matchMedia('(max-width: 760px)').matches) { mode = 'day'; viewStart = startOfDay(Date.now()); } // phones start on the day view
 const sheetRows = {}; // weekStart -> [{cat, desc}] rows added by hand that have no time yet
 
 // ---------- helpers ----------
@@ -1090,6 +1121,7 @@ $('#helpStart').onclick = () => $('#tabMe').click();
 
 async function boot() {
   await loadConfig();
+  $('#mode').value = mode;
   const mgr = cfg.role === 'manager';
   $('#tabTeam').hidden = !mgr;
   $('#roleBadge').textContent = mgr ? 'Manager' : 'Staff';
