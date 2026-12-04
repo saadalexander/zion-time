@@ -1,0 +1,11 @@
+{
+  "name": "zion-time",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "time.example.com", "custom_domain": true }],
+  "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
+  "d1_databases": [{ "binding": "DB", "database_name": "zion-time", "database_id": "YOUR_D1_DATABASE_ID" }]
+  // Secrets (set with `npx wrangler secret put NAME`): TEAM_CODE, MANAGER_CODE, SESSION_SECRET
+}

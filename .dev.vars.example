@@ -1,0 +1,3 @@
+MANAGER_CODE="choose-a-manager-passcode"
+TEAM_CODE="any-random-value"
+SESSION_SECRET="any-long-random-value"

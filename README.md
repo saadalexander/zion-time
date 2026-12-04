@@ -1,0 +1,70 @@
+# ZION Time
+
+A simple, fast time tracker for small teams, built to run free on Cloudflare (Workers + D1). Staff track their hours; a manager approves weeks, sees pay and super, and staff send fortnightly invoices.
+
+![The timer bar](public/help/2-timer.jpg)
+
+## Features
+
+- **Track time your way:** a live timer, typing a duration (`1:30`, `45m`, `1.5`), dragging on a week calendar, **+ Add past time** for earlier days, or a timesheet grid with **Copy last week**.
+- **Personal logins:** each person gets their own passcode and only sees their own time and invoices. The manager has a separate passcode.
+- **Per-person activities:** shared activities for everyone, plus each person's own list they can add to, rename, recolour or hide.
+- **Weekly submit and approve:** submitted and approved weeks lock so hours can't change after approval.
+- **Daily goals** with a progress bar.
+- **Team report (manager):** hours per person per day, hourly rate, super %, wages and total cost, CSV export, and approvals.
+- **Fortnightly invoices:** once both weeks of a pay fortnight are approved, staff get an itemised invoice with a PDF download and a one-click Gmail draft.
+- **Built-in guide:** a "How to use" tab that walks through the screen from top to bottom.
+
+No build step and no dependencies: one Worker (`src/worker.js`), one HTML page (`public/index.html`) and a SQLite database (D1).
+
+## Deploy your own (free Cloudflare account)
+
+1. Install Wrangler and sign in:
+   ```bash
+   npx wrangler login
+   ```
+2. Create the database and paste its ID into `wrangler.jsonc` (`database_id`):
+   ```bash
+   npx wrangler d1 create zion-time
+   ```
+3. Create the tables:
+   ```bash
+   npx wrangler d1 execute zion-time --remote --file schema.sql
+   ```
+4. Set your web address in `wrangler.jsonc` (`routes`, a domain on your Cloudflare account). Or remove `routes` and set `"workers_dev": true` to use a free `*.workers.dev` address.
+5. Set three secrets. Use long random values:
+   ```bash
+   npx wrangler secret put MANAGER_CODE     # the manager's passcode
+   npx wrangler secret put SESSION_SECRET   # signs sign-in cookies
+   npx wrangler secret put TEAM_CODE        # extra signing secret (not a login)
+   ```
+6. Deploy:
+   ```bash
+   npx wrangler deploy
+   ```
+7. Open the site, sign in with your manager passcode, go to **Team report**, add your people and click **Make code** to create each person's login.
+
+Changing `MANAGER_CODE`, `SESSION_SECRET` or `TEAM_CODE` signs everyone out.
+
+### Updating an existing install
+
+New database changes are in `migrations/`. Run any you haven't applied yet, in order:
+
+```bash
+npx wrangler d1 execute zion-time --remote --file migrations/0007_personal_activities.sql
+```
+
+## Run it locally
+
+Copy `.dev.vars.example` to `.dev.vars`, then:
+
+```bash
+npx wrangler d1 execute zion-time --local --file schema.sql
+npx wrangler dev
+```
+
+## Settings to change
+
+- Currency: `SETTINGS` at the top of `src/worker.js` (default `AUD`).
+- Who invoices are addressed to, and which Monday pay fortnights start on: **Team report** in the app.
+- Brand colours and fonts: the `:root` variables at the top of `public/index.html`.

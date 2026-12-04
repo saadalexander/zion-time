@@ -1,0 +1,381 @@
+// ZION Time — Cloudflare Worker API backed by D1.
+// Static files (public/) are served by Workers Assets; this handles /api/*.
+
+const SETTINGS = { currency: 'AUD' };
+const COOKIE = 'zt_session', SESSION_DAYS = 30;
+
+const json = (body, status = 200, headers = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...headers } });
+const fail = (status, error) => json({ error }, status);
+const enc = new TextEncoder();
+
+// ---------- sessions: role.expiry.signature in an HttpOnly cookie ----------
+// The signing key includes both passcodes, so changing a passcode signs everyone out.
+async function hmac(env, data) {
+  const key = await crypto.subtle.importKey('raw', enc.encode(env.SESSION_SECRET + '|' + env.TEAM_CODE + '|' + env.MANAGER_CODE), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(data));
+  return btoa(String.fromCharCode(...new Uint8Array(sig))).replace(/[+/=]/g, c => ({ '+': '-', '/': '_', '=': '' }[c]));
+}
+function same(a, b) {
+  const x = enc.encode(String(a)), y = enc.encode(String(b));
+  return x.length === y.length && crypto.subtle.timingSafeEqual(x, y);
+}
+// Session subject is 'manager', or 's~<tag>' for a staff member, where tag is the start of their passcode hash.
+// Giving someone a new code changes the tag, which signs out their old sessions.
+async function roleOf(req, env) {
+  const m = (req.headers.get('Cookie') || '').match(new RegExp(`(?:^|;\\s*)${COOKIE}=([^;]+)`));
+  if (!m) return null;
+  const [who, exp, sig] = m[1].split('.');
+  if (!who || !exp || !sig || Number(exp) < Date.now()) return null;
+  if (!same(sig, await hmac(env, `${who}.${exp}`))) return null;
+  if (who === 'manager') return { role: 'manager', me: null };
+  const tag = who.startsWith('s~') ? who.slice(2) : '';
+  if (tag.length !== 16) return null;
+  const r = await env.DB.prepare('SELECT name FROM people WHERE substr(passcode_hash, 1, 16) = ? AND archived = 0').bind(tag).first();
+  return r ? { role: 'team', me: r.name } : null;
+}
+// Personal passcodes: stored only as a salted SHA-256 hash.
+async function codeHash(env, code) {
+  const norm = String(code || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const d = await crypto.subtle.digest('SHA-256', enc.encode(env.SESSION_SECRET + '|staff-code|' + norm));
+  return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
+function newCode() {
+  const abc = 'abcdefghjkmnpqrstuvwxyz23456789', b = crypto.getRandomValues(new Uint8Array(12));
+  const c = [...b].map(x => abc[x % abc.length]).join('');
+  return `${c.slice(0, 4)}-${c.slice(4, 8)}-${c.slice(8)}`;
+}
+async function sessionCookie(env, role) {
+  const exp = Date.now() + SESSION_DAYS * 864e5;
+  return `${COOKIE}=${role}.${exp}.${await hmac(env, `${role}.${exp}`)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_DAYS * 86400}`;
+}
+
+// ---------- data helpers ----------
+const toEntry = r => ({ id: r.id, user: r.person, desc: r.description, cat: r.category, start: r.start_ms, end: r.end_ms });
+function clean(e) {
+  const start = Number(e.start), end = e.end == null ? null : Number(e.end);
+  if (!e.user || !Number.isFinite(start) || (end !== null && (!Number.isFinite(end) || end < start))) return null;
+  return { id: e.id ? String(e.id).slice(0, 64) : crypto.randomUUID(), user: String(e.user).slice(0, 80), desc: String(e.desc || '').slice(0, 300), cat: String(e.cat || '').slice(0, 80), start, end };
+}
+// A submitted or approved week can't be changed until it is withdrawn or reopened.
+const lockedWeek = (env, user, t) =>
+  env.DB.prepare(`SELECT status FROM weeks WHERE person = ? AND status != 'open' AND ? >= start_ms AND ? < end_ms`).bind(user, t, t).first();
+const LOCKED = w => fail(423, `This week is ${w.status} and locked. ${w.status === 'submitted' ? 'Withdraw it' : 'Ask a manager to reopen it'} to make changes.`);
+const cleanName = s => String(s || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+const knownPerson = async (env, name) => !!(await env.DB.prepare('SELECT 1 FROM people WHERE name = ?').bind(name).first());
+
+async function api(req, env, url) {
+  const p = url.pathname, method = req.method;
+
+  if (p === '/api/login' && method === 'POST') {
+    const { code } = await req.json().catch(() => ({}));
+    if (same(code, env.MANAGER_CODE)) return json({ role: 'manager' }, 200, { 'Set-Cookie': await sessionCookie(env, 'manager') });
+    const h = await codeHash(env, code);
+    const person = code && await env.DB.prepare('SELECT name FROM people WHERE passcode_hash = ? AND archived = 0').bind(h).first();
+    if (!person) { await new Promise(r => setTimeout(r, 800)); return fail(401, 'That passcode is not right.'); }
+    return json({ role: 'team' }, 200, { 'Set-Cookie': await sessionCookie(env, 's~' + h.slice(0, 16)) });
+  }
+  if (p === '/api/logout' && method === 'POST')
+    return json({ ok: true }, 200, { 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0` });
+
+  const session = await roleOf(req, env);
+  if (!session) return fail(401, 'Please sign in.');
+  const { role, me } = session, manager = role === 'manager';
+  const own = u => manager || u === me; // staff can only see and change their own time
+  const body = method === 'POST' ? await req.json().catch(() => null) : null;
+  if (method === 'POST' && !body) return fail(400, 'Invalid request.');
+
+  if (p === '/api/config' && method === 'GET') {
+    const [ppl, cats, sets, hid] = await env.DB.batch([
+      env.DB.prepare('SELECT name, rate, super, goal, archived, passcode_hash IS NOT NULL AS has_code FROM people ORDER BY rowid'),
+      manager ? env.DB.prepare('SELECT name, color, archived, owner FROM categories ORDER BY sort, rowid')
+        : env.DB.prepare('SELECT name, color, archived, owner FROM categories WHERE owner IS NULL OR owner = ? ORDER BY sort, rowid').bind(me),
+      env.DB.prepare('SELECT key, value FROM settings'),
+      manager ? env.DB.prepare('SELECT person, name FROM hidden_categories') : env.DB.prepare('SELECT person, name FROM hidden_categories WHERE person = ?').bind(me),
+    ]);
+    const settings = { ...SETTINGS };
+    sets.results.forEach(r => { settings[r.key] = r.value; });
+    const profiles = {};
+    const people = manager ? ppl.results : ppl.results.filter(r => r.name === me);
+    people.forEach(r => { profiles[r.name] = { goal: r.goal ?? undefined, ...(manager ? { rate: r.rate ?? undefined, super: r.super ?? undefined, hasCode: !!r.has_code } : {}) }; });
+    const pick = (rows, archived) => rows.filter(r => !!r.archived === archived);
+    return json({
+      role, me, profiles, settings,
+      users: pick(people, false).map(r => r.name),
+      archivedUsers: manager ? pick(ppl.results, true).map(r => r.name) : [],
+      // owner null = everyone's activity; otherwise it belongs to that person. hidden = shared ones a person has hidden.
+      categories: pick(cats.results, false).map(({ name, color, owner }) => ({ name, color, owner })),
+      archivedCategories: pick(cats.results, true).map(({ name, color, owner }) => ({ name, color, owner })), // still colour old entries
+      hidden: hid.results.map(r => [r.person, r.name]),
+    });
+  }
+
+  if (p === '/api/users' && method === 'POST') {
+    if (!manager) return fail(403, 'Only a manager can add people.');
+    const n = cleanName(body.name);
+    if (!n) return fail(400, 'Name required.');
+    await env.DB.prepare('INSERT INTO people (name) VALUES (?) ON CONFLICT (name) DO UPDATE SET archived = 0').bind(n).run();
+    return json({ ok: true });
+  }
+
+  // ----- managing people (manager only) -----
+  if (p.startsWith('/api/people/') && !manager) return fail(403, 'Only a manager can change the team list.');
+  if (p === '/api/people/rename' && method === 'POST') {
+    const from = String(body.from || ''), to = cleanName(body.to);
+    if (!to) return fail(400, 'Name required.');
+    if (!(await knownPerson(env, from))) return fail(404, 'Unknown person.');
+    if (from === to) return json({ ok: true });
+    if (await knownPerson(env, to)) return fail(409, `There is already someone called "${to}".`);
+    // Their time, submitted weeks and settings all move to the new name.
+    await env.DB.batch([
+      env.DB.prepare('UPDATE people SET name = ? WHERE name = ?').bind(to, from),
+      env.DB.prepare('UPDATE entries SET person = ? WHERE person = ?').bind(to, from),
+      env.DB.prepare('UPDATE weeks SET person = ? WHERE person = ?').bind(to, from),
+      env.DB.prepare('UPDATE categories SET owner = ? WHERE owner = ?').bind(to, from),
+      env.DB.prepare('UPDATE hidden_categories SET person = ? WHERE person = ?').bind(to, from),
+    ]);
+    return json({ ok: true });
+  }
+  if (p === '/api/people/remove' && method === 'POST') {
+    if (!(await knownPerson(env, body.name))) return fail(404, 'Unknown person.');
+    const used = await env.DB.prepare('SELECT 1 FROM entries WHERE person = ? LIMIT 1').bind(body.name).first();
+    if (used) { // keep their history in reports; just hide them from the list
+      await env.DB.batch([
+        env.DB.prepare('UPDATE people SET archived = 1 WHERE name = ?').bind(body.name),
+        env.DB.prepare('UPDATE entries SET end_ms = ? WHERE person = ? AND end_ms IS NULL').bind(Date.now(), body.name),
+      ]);
+      return json({ result: 'archived' });
+    }
+    await env.DB.batch([
+      env.DB.prepare('DELETE FROM people WHERE name = ?').bind(body.name),
+      env.DB.prepare('DELETE FROM weeks WHERE person = ?').bind(body.name),
+      env.DB.prepare('DELETE FROM categories WHERE owner = ?').bind(body.name),
+      env.DB.prepare('DELETE FROM hidden_categories WHERE person = ?').bind(body.name),
+    ]);
+    return json({ result: 'deleted' });
+  }
+  if (p === '/api/people/code' && method === 'POST') {
+    // Make (or replace) someone's personal passcode. It's shown once; only the hash is kept.
+    if (!(await knownPerson(env, body.name))) return fail(404, 'Unknown person.');
+    const code = newCode();
+    await env.DB.prepare('UPDATE people SET passcode_hash = ? WHERE name = ?').bind(await codeHash(env, code), body.name).run();
+    return json({ code });
+  }
+  if (p === '/api/people/restore' && method === 'POST') {
+    await env.DB.prepare('UPDATE people SET archived = 0 WHERE name = ?').bind(String(body.name || '')).run();
+    return json({ ok: true });
+  }
+
+  // ----- activities -----
+  // Shared activities (owner NULL) are for everyone and only a manager changes them. Each person can also have their
+  // own activities, which they (or a manager) add, rename, recolour and remove, and they can hide shared ones.
+  const color = c => /^#[0-9a-f]{6}$/i.test(c || '') ? c : '#64748b';
+  const catRow = n => env.DB.prepare('SELECT name, owner, archived FROM categories WHERE name = ?').bind(n).first();
+  const canEdit = c => manager || (c.owner && c.owner === me);
+  const TAKEN = n => fail(409, `There is already an activity called "${n}". Pick a slightly different name.`);
+  if (p === '/api/categories' && method === 'POST') {
+    const n = cleanName(body.name);
+    if (!n) return fail(400, 'Activity name required.');
+    let owner = manager ? (body.owner ? String(body.owner) : null) : me;
+    if (owner && !(await knownPerson(env, owner))) return fail(400, 'Unknown person.');
+    const cur = await catRow(n);
+    if (cur && !(cur.archived && canEdit(cur) && cur.owner === owner)) return TAKEN(n);
+    await env.DB.prepare(`INSERT INTO categories (name, color, sort, owner) VALUES (?, ?, (SELECT COALESCE(MAX(sort), 0) + 1 FROM categories), ?)
+      ON CONFLICT (name) DO UPDATE SET archived = 0, color = excluded.color`).bind(n, color(body.color), owner).run();
+    return json({ ok: true });
+  }
+  if (p === '/api/categories/update' && method === 'POST') {
+    const from = String(body.from || ''), to = cleanName(body.name ?? from);
+    if (!to) return fail(400, 'Activity name required.');
+    const cur = await catRow(from);
+    if (!cur) return fail(404, 'Unknown activity.');
+    if (!canEdit(cur)) return fail(403, cur.owner ? "You can only change your own activities." : 'Only a manager can change shared activities.');
+    if (to !== from && (await catRow(to))) return TAKEN(to);
+    let owner = cur.owner;
+    if (body.owner !== undefined) {
+      if (!manager) return fail(403, 'Only a manager can change who an activity is for.');
+      owner = body.owner ? String(body.owner) : null;
+      if (owner && !(await knownPerson(env, owner))) return fail(400, 'Unknown person.');
+    }
+    // Renaming relabels past time too (including locked weeks — only the label changes).
+    await env.DB.batch([
+      env.DB.prepare('UPDATE categories SET name = ?, color = COALESCE(?, color), owner = ? WHERE name = ?').bind(to, body.color ? color(body.color) : null, owner, from),
+      env.DB.prepare('UPDATE entries SET category = ? WHERE category = ?').bind(to, from),
+      env.DB.prepare('UPDATE hidden_categories SET name = ? WHERE name = ?').bind(to, from),
+      ...(owner ? [env.DB.prepare('DELETE FROM hidden_categories WHERE name = ?').bind(to)] : []),
+    ]);
+    return json({ ok: true });
+  }
+  if (p === '/api/categories/remove' && method === 'POST') {
+    const n = String(body.name || ''), cur = await catRow(n);
+    if (!cur) return fail(404, 'Unknown activity.');
+    if (!canEdit(cur)) return fail(403, 'Only a manager can remove shared activities. You can hide it from your list instead.');
+    const used = await env.DB.prepare('SELECT 1 FROM entries WHERE category = ? LIMIT 1').bind(n).first();
+    await env.DB.batch([
+      env.DB.prepare(used ? 'UPDATE categories SET archived = 1 WHERE name = ?' : 'DELETE FROM categories WHERE name = ?').bind(n),
+      ...(used ? [] : [env.DB.prepare('DELETE FROM hidden_categories WHERE name = ?').bind(n)]),
+    ]);
+    return json({ result: used ? 'archived' : 'deleted' });
+  }
+  if (p === '/api/categories/restore' && method === 'POST') {
+    const cur = await catRow(String(body.name || ''));
+    if (!cur || !canEdit(cur)) return fail(403, 'You can only restore your own activities.');
+    await env.DB.prepare('UPDATE categories SET archived = 0 WHERE name = ?').bind(cur.name).run();
+    return json({ ok: true });
+  }
+  if (p === '/api/categories/hide' && method === 'POST') {
+    // Hide or show a shared activity in one person's list.
+    const person = manager ? String(body.person || '') : me, cur = await catRow(String(body.name || ''));
+    if (!(await knownPerson(env, person))) return fail(400, 'Unknown person.');
+    if (!cur || cur.owner) return fail(400, 'Only shared activities can be hidden.');
+    await env.DB.prepare(body.hidden ? 'INSERT OR IGNORE INTO hidden_categories (person, name) VALUES (?, ?)' : 'DELETE FROM hidden_categories WHERE person = ? AND name = ?').bind(person, cur.name).run();
+    return json({ ok: true });
+  }
+
+  if (p === '/api/profile' && method === 'POST') {
+    if (!(await knownPerson(env, body.name))) return fail(400, 'Unknown person.');
+    if (!own(body.name)) return fail(403, 'You can only change your own details.');
+    if (body.rate !== undefined) {
+      if (!manager) return fail(403, 'Only a manager can set pay rates.');
+      await env.DB.prepare('UPDATE people SET rate = ? WHERE name = ?').bind(Math.max(0, Number(body.rate) || 0), body.name).run();
+    }
+    if (body.super !== undefined) {
+      if (!manager) return fail(403, 'Only a manager can set super.');
+      await env.DB.prepare('UPDATE people SET super = ? WHERE name = ?').bind(Math.min(100, Math.max(0, Number(body.super) || 0)), body.name).run();
+    }
+    if (body.details !== undefined)
+      await env.DB.prepare('UPDATE people SET invoice_details = ? WHERE name = ?').bind(String(body.details).slice(0, 1000), body.name).run();
+    if (body.goal !== undefined)
+      await env.DB.prepare('UPDATE people SET goal = ? WHERE name = ?').bind(Math.min(24, Math.max(0, Number(body.goal) || 0)), body.name).run();
+    return json({ ok: true });
+  }
+
+  // ----- invoices -----
+  if (p === '/api/settings' && method === 'POST') {
+    if (!manager) return fail(403, 'Only a manager can change settings.');
+    const allowed = { invoiceToName: 120, invoiceToEmail: 200, payStart: 10 };
+    if ('payStart' in body && !/^\d{4}-\d{2}-\d{2}$/.test(String(body.payStart))) return fail(400, 'Pick a valid date for the pay fortnight.');
+    const stmts = Object.entries(body).filter(([k]) => allowed[k]).map(([k, v]) =>
+      env.DB.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').bind(k, String(v).trim().slice(0, allowed[k])));
+    if (stmts.length) await env.DB.batch(stmts);
+    return json({ ok: true });
+  }
+  if (p === '/api/invoice' && method === 'GET') {
+    // Invoices cover a pay fortnight (two weeks). Each week must be approved, or be finished with no time in it,
+    // and at least one week must be approved.
+    const user = url.searchParams.get('user') || '';
+    if (!own(user)) return fail(403, 'You can only see your own invoices.');
+    const starts = [Number(url.searchParams.get('start')), Number(url.searchParams.get('start2'))];
+    const gap = starts[1] - starts[0];
+    if (!starts.every(Number.isFinite) || gap < 6.9 * 864e5 || gap > 7.1 * 864e5) return fail(400, 'Invalid fortnight.');
+    const now = Date.now(), weeks = [];
+    for (let i = 0; i < 2; i++) {
+      const w = await env.DB.prepare('SELECT start_ms, end_ms, status, at FROM weeks WHERE person = ? AND start_ms = ?').bind(user, starts[i]).first();
+      const end = w?.end_ms || (i === 0 ? starts[1] : starts[1] + 7 * 864e5);
+      const n = (await env.DB.prepare('SELECT COUNT(*) AS n FROM entries WHERE person = ? AND start_ms >= ? AND start_ms < ?').bind(user, starts[i], end).first()).n;
+      weeks.push({ start: starts[i], end, status: w?.status || 'open', at: w?.at || 0, n });
+    }
+    const ready = weeks.every(w => w.status === 'approved' || (w.n === 0 && now >= w.end)) && weeks.some(w => w.status === 'approved');
+    if (!ready) {
+      const which = weeks.find(w => w.status !== 'approved' && !(w.n === 0 && now >= w.end));
+      return fail(403, which && which.n === 0
+        ? 'Your invoice covers the whole fortnight, so it will be ready once the fortnight ends (or once both weeks are approved).'
+        : 'Your invoice covers the whole fortnight, so it will be ready once both weeks are approved.');
+    }
+    const from = weeks[0].start, to = weeks[1].end;
+    const [person, rows, sets] = await env.DB.batch([
+      env.DB.prepare('SELECT name, rate, super, invoice_details FROM people WHERE name = ?').bind(user),
+      env.DB.prepare('SELECT * FROM entries WHERE person = ? AND start_ms >= ? AND start_ms < ? AND end_ms IS NOT NULL ORDER BY start_ms').bind(user, from, to),
+      env.DB.prepare('SELECT key, value FROM settings'),
+    ]);
+    const p0 = person.results[0] || {}, settings = { ...SETTINGS };
+    sets.results.forEach(r => { settings[r.key] = r.value; });
+    return json({
+      user, start: from, end: to, approvedAt: Math.max(...weeks.map(w => w.at)),
+      rate: p0.rate || 0, super: p0.super || 0, details: p0.invoice_details || '',
+      entries: rows.results.map(toEntry), settings,
+    });
+  }
+  if (p === '/api/my-details' && method === 'GET') {
+    if (!own(url.searchParams.get('user') || '')) return fail(403, 'You can only see your own details.');
+    const r = await env.DB.prepare('SELECT invoice_details FROM people WHERE name = ?').bind(url.searchParams.get('user') || '').first();
+    return json({ details: r?.invoice_details || '' });
+  }
+
+  if (p === '/api/weeks' && method === 'GET') {
+    const { results } = await (manager ? env.DB.prepare('SELECT person, start_ms, end_ms, status, at FROM weeks')
+      : env.DB.prepare('SELECT person, start_ms, end_ms, status, at FROM weeks WHERE person = ?').bind(me)).all();
+    return json(results.map(w => ({ user: w.person, start: w.start_ms, end: w.end_ms, status: w.status, at: w.at })));
+  }
+
+  if (p === '/api/weeks' && method === 'POST') {
+    const start = Number(body.start), end = Number(body.end), status = body.status;
+    if (!(await knownPerson(env, body.user)) || !Number.isFinite(start) || !(end > start) || !['open', 'submitted', 'approved'].includes(status))
+      return fail(400, 'Invalid week.');
+    if (!own(body.user)) return fail(403, 'You can only submit your own weeks.');
+    const cur = await env.DB.prepare('SELECT status FROM weeks WHERE person = ? AND start_ms = ?').bind(body.user, start).first();
+    if (!manager && (status === 'approved' || cur?.status === 'approved')) return fail(403, 'Only a manager can approve or reopen a week.');
+    const now = Date.now(), stmts = [
+      env.DB.prepare(`INSERT INTO weeks (person, start_ms, end_ms, status, at) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (person, start_ms) DO UPDATE SET end_ms = excluded.end_ms, status = excluded.status, at = excluded.at`).bind(body.user, start, end, status, now),
+    ];
+    if (status === 'submitted') // a running timer in a submitted week is stopped
+      stmts.push(env.DB.prepare('UPDATE entries SET end_ms = MIN(?, ?) WHERE person = ? AND end_ms IS NULL AND start_ms >= ? AND start_ms < ?').bind(now, end, body.user, start, end));
+    await env.DB.batch(stmts);
+    return json({ user: body.user, start, end, status, at: now });
+  }
+
+  if (p === '/api/entries' && method === 'GET') {
+    const from = Number(url.searchParams.get('from') || 0), to = Number(url.searchParams.get('to') || 9e15), user = url.searchParams.get('user');
+    if (!user && !manager) return fail(403, 'Only a manager can see the whole team.');
+    if (user && !own(user)) return fail(403, 'You can only see your own time.');
+    const now = Date.now();
+    const q = user
+      ? env.DB.prepare('SELECT * FROM entries WHERE person = ? AND start_ms < ? AND COALESCE(end_ms, ?) > ?').bind(user, to, now, from)
+      : env.DB.prepare('SELECT * FROM entries WHERE start_ms < ? AND COALESCE(end_ms, ?) > ?').bind(to, now, from);
+    return json((await q.all()).results.map(toEntry));
+  }
+
+  if (p === '/api/entries' && method === 'POST') {
+    const e = clean(body);
+    if (!e) return fail(400, 'Invalid entry.');
+    const old = await env.DB.prepare('SELECT person, start_ms FROM entries WHERE id = ?').bind(e.id).first();
+    if (!own(e.user) || (old && !own(old.person))) return fail(403, 'You can only change your own time.');
+    if (!(await knownPerson(env, e.user))) return fail(400, 'Unknown person.');
+    const lock = (await lockedWeek(env, e.user, e.start)) || (old && (await lockedWeek(env, old.person, old.start_ms)));
+    if (lock) return LOCKED(lock);
+    const stmts = [];
+    if (e.end === null) // only one running timer per person
+      stmts.push(env.DB.prepare('UPDATE entries SET end_ms = MAX(start_ms, ?) WHERE person = ? AND end_ms IS NULL AND id != ?').bind(e.start, e.user, e.id));
+    stmts.push(env.DB.prepare(`INSERT INTO entries (id, person, description, category, start_ms, end_ms) VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT (id) DO UPDATE SET person = excluded.person, description = excluded.description, category = excluded.category, start_ms = excluded.start_ms, end_ms = excluded.end_ms`)
+      .bind(e.id, e.user, e.desc, e.cat, e.start, e.end));
+    await env.DB.batch(stmts);
+    return json(e);
+  }
+
+  const m = p.match(/^\/api\/entries\/([\w-]+)$/);
+  if (m && method === 'DELETE') {
+    const old = await env.DB.prepare('SELECT person, start_ms FROM entries WHERE id = ?').bind(m[1]).first();
+    if (old && !own(old.person)) return fail(403, 'You can only change your own time.');
+    const lock = old && (await lockedWeek(env, old.person, old.start_ms));
+    if (lock) return LOCKED(lock);
+    await env.DB.prepare('DELETE FROM entries WHERE id = ?').bind(m[1]).run();
+    return json({ ok: true });
+  }
+
+  return fail(404, 'Not found.');
+}
+
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(req);
+    if (!env.TEAM_CODE || !env.MANAGER_CODE || !env.SESSION_SECRET) return fail(500, 'Server passcodes are not configured.');
+    // Reject cross-site writes (cookies are SameSite=Lax, this is a second guard).
+    const origin = req.headers.get('Origin');
+    if (req.method !== 'GET' && origin && origin !== url.origin) return fail(403, 'Cross-site request blocked.');
+    try { return await api(req, env, url); }
+    catch (err) { return fail(500, 'Server error: ' + (err.message || err)); }
+  },
+};
