@@ -1,7 +1,10 @@
 // ZION Time — Cloudflare Worker API backed by D1.
 // Static files (public/) are served by Workers Assets; this handles /api/*.
 
+import { settingsOf, queued, flush, testEmail, notifyLogged, weekEmail, sendInvoice } from './mail.js';
+
 const SETTINGS = { currency: 'AUD' };
+const TIME_ZONE = 'Australia/Sydney'; // the manager's time zone, for the 6pm daily summary
 const COOKIE = 'zt_session', SESSION_DAYS = 30;
 
 const json = (body, status = 200, headers = {}) =>
@@ -64,7 +67,46 @@ const LOCKED = w => fail(423, `This week is ${w.status} and locked. ${w.status =
 const cleanName = s => String(s || '').trim().replace(/\s+/g, ' ').slice(0, 80);
 const knownPerson = async (env, name) => !!(await env.DB.prepare('SELECT 1 FROM people WHERE name = ?').bind(name).first());
 
-async function api(req, env, url) {
+// Weeks are stored by their owner's local Monday midnight. Someone in another time zone asks for the same week with a
+// slightly different start, so match the closest one (weeks are 7 days apart; time zones differ by about a day at most).
+const weekNear = (env, person, start) => env.DB.prepare('SELECT * FROM weeks WHERE person = ? AND ABS(start_ms - ?) < 129600000 ORDER BY ABS(start_ms - ?) LIMIT 1').bind(person, start, start).first();
+
+async function loadInvoice(env, user, starts) {
+  // Invoices cover a pay fortnight (two weeks). Each week must be approved, or be finished with no time in it,
+  // and at least one week must be approved.
+  const gap = starts[1] - starts[0];
+  if (!starts.every(Number.isFinite) || gap < 6.9 * 864e5 || gap > 7.1 * 864e5) return { error: fail(400, 'Invalid fortnight.') };
+  const now = Date.now(), weeks = [];
+  for (let i = 0; i < 2; i++) {
+    const w = await weekNear(env, user, starts[i]);
+    if (w) starts[i] = w.start_ms;
+    const end = w?.end_ms || (i === 0 ? starts[1] : starts[1] + 7 * 864e5);
+    const n = (await env.DB.prepare('SELECT COUNT(*) AS n FROM entries WHERE person = ? AND start_ms >= ? AND start_ms < ?').bind(user, starts[i], end).first()).n;
+    weeks.push({ start: starts[i], end, status: w?.status || 'open', at: w?.at || 0, n });
+  }
+  const ready = weeks.every(w => w.status === 'approved' || (w.n === 0 && now >= w.end)) && weeks.some(w => w.status === 'approved');
+  if (!ready) {
+    const which = weeks.find(w => w.status !== 'approved' && !(w.n === 0 && now >= w.end));
+    return { error: fail(403, which && which.n === 0
+      ? 'Your invoice covers the whole fortnight, so it will be ready once the fortnight ends (or once both weeks are approved).'
+      : 'Your invoice covers the whole fortnight, so it will be ready once both weeks are approved.') };
+  }
+  const from = weeks[0].start, to = weeks[1].end;
+  const [person, rows, sets] = await env.DB.batch([
+    env.DB.prepare('SELECT name, rate, super, invoice_details FROM people WHERE name = ?').bind(user),
+    env.DB.prepare('SELECT * FROM entries WHERE person = ? AND start_ms >= ? AND start_ms < ? AND end_ms IS NOT NULL ORDER BY start_ms').bind(user, from, to),
+    env.DB.prepare('SELECT key, value FROM settings'),
+  ]);
+  const p0 = person.results[0] || {}, settings = { ...SETTINGS };
+  sets.results.forEach(r => { settings[r.key] = r.value; });
+  return {
+    user, weeks: starts, start: from, end: to, approvedAt: Math.max(...weeks.map(w => w.at)),
+    rate: p0.rate || 0, super: p0.super || 0, details: p0.invoice_details || '',
+    entries: rows.results.map(toEntry), settings,
+  };
+}
+
+async function api(req, env, url, ctx) {
   const p = url.pathname, method = req.method;
 
   if (p === '/api/login' && method === 'POST') {
@@ -132,6 +174,7 @@ async function api(req, env, url) {
       env.DB.prepare('UPDATE entries SET person = ? WHERE person = ?').bind(to, from),
       env.DB.prepare('UPDATE weeks SET person = ? WHERE person = ?').bind(to, from),
       env.DB.prepare('UPDATE categories SET owner = ? WHERE owner = ?').bind(to, from),
+      env.DB.prepare('UPDATE invoices SET person = ? WHERE person = ?').bind(to, from),
       env.DB.prepare('UPDATE hidden_categories SET person = ? WHERE person = ?').bind(to, from),
     ]);
     return json({ ok: true });
@@ -253,48 +296,42 @@ async function api(req, env, url) {
   // ----- invoices -----
   if (p === '/api/settings' && method === 'POST') {
     if (!manager) return fail(403, 'Only a manager can change settings.');
-    const allowed = { invoiceToName: 120, invoiceToEmail: 200, payStart: 10 };
+    const allowed = { invoiceToName: 120, invoiceToEmail: 200, payStart: 10, notifyLogged: 5, notifySubmit: 3 };
+    if ('notifyLogged' in body && !['each', 'daily', 'off'].includes(body.notifyLogged)) return fail(400, 'Unknown notification choice.');
     if ('payStart' in body && !/^\d{4}-\d{2}-\d{2}$/.test(String(body.payStart))) return fail(400, 'Pick a valid date for the pay fortnight.');
     const stmts = Object.entries(body).filter(([k]) => allowed[k]).map(([k, v]) =>
       env.DB.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value').bind(k, String(v).trim().slice(0, allowed[k])));
     if (stmts.length) await env.DB.batch(stmts);
     return json({ ok: true });
   }
-  if (p === '/api/invoice' && method === 'GET') {
-    // Invoices cover a pay fortnight (two weeks). Each week must be approved, or be finished with no time in it,
-    // and at least one week must be approved.
-    const user = url.searchParams.get('user') || '';
+  if (p === '/api/invoice' && (method === 'GET' || method === 'POST')) {
+    const arg = k => method === 'GET' ? url.searchParams.get(k) : body[k], user = String(arg('user') || '');
     if (!own(user)) return fail(403, 'You can only see your own invoices.');
-    const starts = [Number(url.searchParams.get('start')), Number(url.searchParams.get('start2'))];
-    const gap = starts[1] - starts[0];
-    if (!starts.every(Number.isFinite) || gap < 6.9 * 864e5 || gap > 7.1 * 864e5) return fail(400, 'Invalid fortnight.');
-    const now = Date.now(), weeks = [];
-    for (let i = 0; i < 2; i++) {
-      const w = await env.DB.prepare('SELECT start_ms, end_ms, status, at FROM weeks WHERE person = ? AND start_ms = ?').bind(user, starts[i]).first();
-      const end = w?.end_ms || (i === 0 ? starts[1] : starts[1] + 7 * 864e5);
-      const n = (await env.DB.prepare('SELECT COUNT(*) AS n FROM entries WHERE person = ? AND start_ms >= ? AND start_ms < ?').bind(user, starts[i], end).first()).n;
-      weeks.push({ start: starts[i], end, status: w?.status || 'open', at: w?.at || 0, n });
-    }
-    const ready = weeks.every(w => w.status === 'approved' || (w.n === 0 && now >= w.end)) && weeks.some(w => w.status === 'approved');
-    if (!ready) {
-      const which = weeks.find(w => w.status !== 'approved' && !(w.n === 0 && now >= w.end));
-      return fail(403, which && which.n === 0
-        ? 'Your invoice covers the whole fortnight, so it will be ready once the fortnight ends (or once both weeks are approved).'
-        : 'Your invoice covers the whole fortnight, so it will be ready once both weeks are approved.');
-    }
-    const from = weeks[0].start, to = weeks[1].end;
-    const [person, rows, sets] = await env.DB.batch([
-      env.DB.prepare('SELECT name, rate, super, invoice_details FROM people WHERE name = ?').bind(user),
-      env.DB.prepare('SELECT * FROM entries WHERE person = ? AND start_ms >= ? AND start_ms < ? AND end_ms IS NOT NULL ORDER BY start_ms').bind(user, from, to),
-      env.DB.prepare('SELECT key, value FROM settings'),
-    ]);
-    const p0 = person.results[0] || {}, settings = { ...SETTINGS };
-    sets.results.forEach(r => { settings[r.key] = r.value; });
-    return json({
-      user, start: from, end: to, approvedAt: Math.max(...weeks.map(w => w.at)),
-      rate: p0.rate || 0, super: p0.super || 0, details: p0.invoice_details || '',
-      entries: rows.results.map(toEntry), settings,
-    });
+    const inv = await loadInvoice(env, user, [Number(arg('start')), Number(arg('start2'))]);
+    if (inv.error) return inv.error;
+    const sent = await env.DB.prepare('SELECT number, total, sent_at FROM invoices WHERE person = ? AND ABS(start_ms - ?) < 129600000').bind(user, inv.start).first();
+    if (method === 'GET') return json({ ...inv, sentAt: sent?.sent_at || null });
+    // POST submits the invoice: it is emailed to the manager with a PDF.
+    if (!inv.rate) return fail(400, 'No hourly rate is set for you yet. Ask your manager to add it, then try again.');
+    if (!inv.details.trim()) return fail(400, 'Add your ABN, address and bank details first.');
+    if (sent && Date.now() - sent.sent_at < 60e3) return fail(429, 'This invoice was sent a moment ago.');
+    let sums;
+    try { sums = await sendInvoice(env, inv); }
+    catch (err) { console.error('invoice email failed', err.code || '', err.message); return fail(502, 'The invoice could not be emailed. Please try again, or use Download PDF and send it yourself.'); }
+    const at = Date.now();
+    await env.DB.prepare(`INSERT INTO invoices (person, start_ms, number, total, sent_at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (person, start_ms) DO UPDATE SET number = excluded.number, total = excluded.total, sent_at = excluded.sent_at`).bind(user, inv.start, sums.number, sums.total, at).run();
+    return json({ ok: true, sentAt: at, number: sums.number, to: inv.settings.invoiceToEmail });
+  }
+  if (p === '/api/invoices' && method === 'GET') {
+    const { results } = await (manager ? env.DB.prepare('SELECT * FROM invoices') : env.DB.prepare('SELECT * FROM invoices WHERE person = ?').bind(me)).all();
+    return json(results.map(r => ({ user: r.person, start: r.start_ms, number: r.number, total: r.total, sentAt: r.sent_at })));
+  }
+  if (p === '/api/notify-test' && method === 'POST') {
+    if (!manager) return fail(403, 'Only a manager can do that.');
+    const to = (await settingsOf(env)).invoiceToEmail;
+    try { await testEmail(env, to); } catch (err) { return fail(502, `The test email could not be sent to ${to || 'anyone'}: ${err.message}`); }
+    return json({ ok: true, to });
   }
   if (p === '/api/my-details' && method === 'GET') {
     if (!own(url.searchParams.get('user') || '')) return fail(403, 'You can only see your own details.');
@@ -309,11 +346,13 @@ async function api(req, env, url) {
   }
 
   if (p === '/api/weeks' && method === 'POST') {
-    const start = Number(body.start), end = Number(body.end), status = body.status;
+    let start = Number(body.start), end = Number(body.end);
+    const status = body.status;
     if (!(await knownPerson(env, body.user)) || !Number.isFinite(start) || !(end > start) || !['open', 'submitted', 'approved'].includes(status))
       return fail(400, 'Invalid week.');
     if (!own(body.user)) return fail(403, 'You can only submit your own weeks.');
-    const cur = await env.DB.prepare('SELECT status FROM weeks WHERE person = ? AND start_ms = ?').bind(body.user, start).first();
+    const cur = await weekNear(env, body.user, start);
+    if (cur) { start = cur.start_ms; end = cur.end_ms; } // the same week, even from another time zone
     if (!manager && (status === 'approved' || cur?.status === 'approved')) return fail(403, 'Only a manager can approve or reopen a week.');
     const now = Date.now(), stmts = [
       env.DB.prepare(`INSERT INTO weeks (person, start_ms, end_ms, status, at) VALUES (?, ?, ?, ?, ?)
@@ -322,6 +361,11 @@ async function api(req, env, url) {
     if (status === 'submitted') // a running timer in a submitted week is stopped
       stmts.push(env.DB.prepare('UPDATE entries SET end_ms = MIN(?, ?) WHERE person = ? AND end_ms IS NULL AND start_ms >= ? AND start_ms < ?').bind(now, end, body.user, start, end));
     await env.DB.batch(stmts);
+    if (status === 'submitted' && cur?.status !== 'submitted' && !manager && (await settingsOf(env)).notifySubmit !== 'off') {
+      // This email covers the whole week, so its entries don't need a separate one.
+      await env.DB.batch([queued(env, await weekEmail(env, body.user, start, end)), env.DB.prepare('UPDATE entries SET notified = 1 WHERE person = ? AND start_ms >= ? AND start_ms < ?').bind(body.user, start, end)]);
+      ctx.waitUntil(flush(env));
+    }
     return json({ user: body.user, start, end, status, at: now });
   }
 
@@ -344,12 +388,13 @@ async function api(req, env, url) {
     if (!(await knownPerson(env, e.user))) return fail(400, 'Unknown person.');
     const lock = (await lockedWeek(env, e.user, e.start)) || (old && (await lockedWeek(env, old.person, old.start_ms)));
     if (lock) return LOCKED(lock);
-    const stmts = [];
+    const stmts = [], now = Date.now(), tz = Number(body.tz);
+    if (!manager && body.tz != null && Math.abs(tz) <= 840) stmts.push(env.DB.prepare('UPDATE people SET tz_min = ? WHERE name = ?').bind(Math.round(tz), me));
     if (e.end === null) // only one running timer per person
-      stmts.push(env.DB.prepare('UPDATE entries SET end_ms = MAX(start_ms, ?) WHERE person = ? AND end_ms IS NULL AND id != ?').bind(e.start, e.user, e.id));
-    stmts.push(env.DB.prepare(`INSERT INTO entries (id, person, description, category, start_ms, end_ms) VALUES (?, ?, ?, ?, ?, ?)
-      ON CONFLICT (id) DO UPDATE SET person = excluded.person, description = excluded.description, category = excluded.category, start_ms = excluded.start_ms, end_ms = excluded.end_ms`)
-      .bind(e.id, e.user, e.desc, e.cat, e.start, e.end));
+      stmts.push(env.DB.prepare('UPDATE entries SET end_ms = MAX(start_ms, ?), logged_at = ? WHERE person = ? AND end_ms IS NULL AND id != ?').bind(e.start, now, e.user, e.id));
+    stmts.push(env.DB.prepare(`INSERT INTO entries (id, person, description, category, start_ms, end_ms, notified, logged_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT (id) DO UPDATE SET person = excluded.person, description = excluded.description, category = excluded.category, start_ms = excluded.start_ms, end_ms = excluded.end_ms, logged_at = excluded.logged_at`)
+      .bind(e.id, e.user, e.desc, e.cat, e.start, e.end, manager ? 1 : 0, now)); // staff time is emailed to the manager
     await env.DB.batch(stmts);
     return json(e);
   }
@@ -368,14 +413,19 @@ async function api(req, env, url) {
 }
 
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const url = new URL(req.url);
     if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(req);
     if (!env.TEAM_CODE || !env.MANAGER_CODE || !env.SESSION_SECRET) return fail(500, 'Server passcodes are not configured.');
     // Reject cross-site writes (cookies are SameSite=Lax, this is a second guard).
     const origin = req.headers.get('Origin');
     if (req.method !== 'GET' && origin && origin !== url.origin) return fail(403, 'Cross-site request blocked.');
-    try { return await api(req, env, url); }
+    try { return await api(req, env, url, ctx); }
     catch (err) { return fail(500, 'Server error: ' + (err.message || err)); }
+  },
+  // Every 10 minutes: email new time, and retry any email that failed.
+  async scheduled(event, env) {
+    await notifyLogged(env, TIME_ZONE);
+    await flush(env);
   },
 };

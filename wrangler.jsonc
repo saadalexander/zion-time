@@ -6,6 +6,9 @@
   "preview_urls": false,
   "routes": [{ "pattern": "time.example.com", "custom_domain": true }],
   "assets": { "directory": "./public", "binding": "ASSETS", "run_worker_first": ["/api/*"] },
-  "d1_databases": [{ "binding": "DB", "database_name": "zion-time", "database_id": "YOUR_D1_DATABASE_ID" }]
+  "d1_databases": [{ "binding": "DB", "database_name": "zion-time", "database_id": "YOUR_D1_DATABASE_ID" }],
+  "send_email": [{ "name": "EMAIL" }],
+  "triggers": { "crons": ["*/10 * * * *"] },
+  "vars": { "MAIL_FROM": "notifications@time.example.com", "APP_URL": "https://time.example.com" }
   // Secrets (set with `npx wrangler secret put NAME`): TEAM_CODE, MANAGER_CODE, SESSION_SECRET
 }

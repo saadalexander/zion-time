@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS people (
   goal REAL,          -- daily hours goal
   archived INTEGER NOT NULL DEFAULT 0, -- removed but history kept
   invoice_details TEXT,                -- ABN, address, bank details shown on invoices
+  tz_min INTEGER,                      -- minutes east of UTC, for times in emails
   passcode_hash TEXT                   -- personal sign-in code (hashed)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS people_passcode ON people (passcode_hash);
@@ -17,7 +18,9 @@ CREATE TABLE IF NOT EXISTS entries (
   description TEXT NOT NULL DEFAULT '',
   category TEXT NOT NULL DEFAULT '',
   start_ms INTEGER NOT NULL,
-  end_ms INTEGER            -- NULL while the timer is running
+  end_ms INTEGER,           -- NULL while the timer is running
+  notified INTEGER NOT NULL DEFAULT 1, -- 0 = the manager hasn't been emailed about it yet
+  logged_at INTEGER         -- when it was last saved
 );
 CREATE INDEX IF NOT EXISTS entries_person_start ON entries (person, start_ms);
 CREATE INDEX IF NOT EXISTS entries_start ON entries (start_ms);
@@ -46,3 +49,8 @@ INSERT OR IGNORE INTO categories (name, color, sort) VALUES
   ('Research & learning', '#6366f1', 6),
   ('Admin & meetings', '#64748b', 7);
 INSERT OR IGNORE INTO people (name) VALUES ('Health Educator');
+-- Emails waiting to go out (deleted once sent, retried if sending fails).
+CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, subject TEXT NOT NULL, html TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0, claimed_at INTEGER);
+-- Invoices staff have submitted, one per pay fortnight.
+CREATE TABLE IF NOT EXISTS invoices (person TEXT NOT NULL, start_ms INTEGER NOT NULL, number TEXT NOT NULL, total REAL NOT NULL, sent_at INTEGER NOT NULL, PRIMARY KEY (person, start_ms));
+INSERT OR IGNORE INTO settings (key, value) VALUES ('notifyLogged', 'each'), ('notifySubmit', 'on');

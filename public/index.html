@@ -247,7 +247,8 @@
     <span class="title" id="tTitle"></span><div class="grow"></div>
     <button id="csv" class="pri">Export CSV</button>
   </div>
-  <p class="hint" style="margin:0 0 10px">Hours and pay for everyone this week. <b>To pay staff:</b> they click <b>Submit week</b> → you click <b>Approve</b> below → they get an <b>Invoice</b> button and email you one invoice per fortnight.</p>
+  <p class="hint" style="margin:0 0 10px">Hours and pay for everyone this week. <b>To pay staff:</b> they click <b>Submit week</b> → you click <b>Approve</b> below → they get an <b>Invoice</b> button and submit one invoice per fortnight, which is emailed to you.</p>
+  <div class="lockbar" id="tPending" style="border-radius:8px;border:1px solid #f1c3bb;margin-bottom:12px" hidden></div>
   <table id="tTable"></table>
   <h3>Timesheet approvals, pay rates &amp; super</h3>
   <table id="pTable"></table>
@@ -262,6 +263,15 @@
     <span class="hint" style="margin-left:12px">Pay fortnights start on</span>
     <input id="tPayStart" type="date" title="Any Monday that starts a pay fortnight">
   </div>
+  <h3>Email notifications</h3>
+  <div class="sheetbar" style="margin-top:0">
+    <label class="hint" for="tNotifyLogged">When staff log time</label>
+    <select id="tNotifyLogged"><option value="each">Email me as they log it</option><option value="daily">One summary a day, at 6pm</option><option value="off">Don't email me</option></select>
+    <label class="hint" for="tNotifySubmit" style="margin-left:12px">When staff submit a week</label>
+    <select id="tNotifySubmit"><option value="on">Email me</option><option value="off">Don't email me</option></select>
+    <button id="tNotifyTest">Send a test email</button>
+  </div>
+  <p class="hint" id="tNotifyNote"></p>
   <h3>Activities</h3>
   <p class="hint" style="margin:-2px 0 8px"><b>Everyone</b> activities show for all staff (they can hide ones they don't use). Activities for one person only show for them. Staff can also add and edit their own under <b>✎ My activities</b>.</p>
   <table id="aTable"></table>
@@ -278,13 +288,14 @@
 <div class="back" id="invoiceBack">
   <div class="inv-wrap">
     <div class="inv-tools">
-      <button class="pri" id="invEmail">✉ Email invoice (Gmail)</button>
+      <button class="red" id="invSend">✉ Submit invoice</button>
       <button id="invPdf">⬇ Download PDF</button>
       <div class="grow"></div>
       <button id="invClose">Close</button>
       <label class="hint" style="width:100%;margin-top:6px">Your details on the invoice (name, ABN, address, bank BSB &amp; account) — saved for next time</label>
       <textarea id="invDetails" placeholder="ABN 12 345 678 901&#10;123 Example St, Suburb NSW 2000&#10;BSB 000-000  Account 12345678"></textarea>
-      <div class="steps" style="width:100%"><span><b>1</b> Add your details above (once)</span><span><b>2</b> Download PDF → "Save as PDF"</span><span><b>3</b> Email invoice → attach the PDF → Send</span></div>
+      <div class="steps" style="width:100%" id="invSteps"><span><b>1</b> Add your details above (once)</span><span><b>2</b> Check the hours and total below</span><span><b>3</b> Submit invoice: it's emailed with the PDF attached</span></div>
+      <p class="lockbar approved" id="invStatus" style="width:100%;margin:0;border-radius:8px" hidden></p>
     </div>
     <div class="invoice" id="invoice"></div>
   </div>
@@ -358,8 +369,8 @@
     <ol>
       <li>Open either approved week of the fortnight and click the red <b>Invoice</b> button.</li>
       <li>Add your name, ABN, address and bank details in the box (first time only; they're saved).</li>
-      <li>Click <b>⬇ Download PDF</b> and choose <b>Save as PDF</b>.</li>
-      <li>Click <b>✉ Email invoice (Gmail)</b>. A Gmail draft opens, already filled in. Attach the PDF and press <b>Send</b>.</li>
+      <li>Check the hours and total, then click the red <b>✉ Submit invoice</b> button. It's emailed to your manager straight away with the PDF attached, so there's nothing else to send.</li>
+      <li>Want your own copy? Click <b>⬇ Download PDF</b> and choose <b>Save as PDF</b>.</li>
     </ol>
 
     <div id="helpMgr" hidden>
@@ -370,6 +381,7 @@
         <li>Set each person's <b>hourly rate</b>, <b>super %</b> and <b>daily goal</b>. Add people, rename them (✎) or remove them (✕). History is kept.</li>
         <li><b>Login code</b>: click <b>Make code</b> to create someone's personal passcode, then send it to them. It's shown once. <b>New code</b> replaces it and signs them out (use it if a code is lost or shared). As manager, <b>Tracking as</b> lets you view anyone's time.</li>
         <li><b>Staff invoices are sent to</b>: the name and email that invoices are addressed to. <b>Pay fortnights start on</b> sets which Monday each two-week invoice period starts on.</li>
+        <li><b>Email notifications</b>: choose whether you're emailed as staff log time, once a day, or not at all, and when they submit a week. Submitted invoices are always emailed to you with the PDF.</li>
         <li><b>Activities</b>: add, recolour, rename or remove activities. The <b>For</b> column sets whether one is for <b>Everyone</b> or just one person. Staff manage their own under <b>✎ My activities</b>.</li>
       </ul>
     </div>
@@ -450,7 +462,9 @@ function end(e) { return e.end ?? Date.now(); }
 function overlap(e, a, b) { return Math.max(0, Math.min(end(e), b) - Math.max(e.start, a)); }
 function esc(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function profile(u) { return cfg.profiles[u] || {}; }
-function weekOf(u, ws) { return weeks.find(w => w.user === u && w.start === ws) || { status: 'open' }; }
+// The same week starts at a slightly different moment for people in other time zones, so allow up to 1.5 days' difference.
+const sameWeek = (a, b) => Math.abs(a - b) < 36 * H;
+function weekOf(u, ws) { return weeks.find(w => w.user === u && sameWeek(w.start, ws)) || { status: 'open' }; }
 function isLocked(u, t) { return weekOf(u, startOfWeek(t)).status !== 'open'; }
 // "1:30", "1:30:00", "1.5", "1.5h", "90m", "1h 30m". `bare` = unit for a plain number ('h' or 'm').
 function parseDur(s, bare = 'h') {
@@ -481,7 +495,7 @@ async function signIn(e) {
   if (!r.ok) return showLogin((await r.json().catch(() => ({}))).error || 'Could not sign in.');
   $('#code').value = ''; $('#login').hidden = true; boot();
 }
-const saveEntry = e => api('/api/entries', { method: 'POST', body: e });
+const saveEntry = e => api('/api/entries', { method: 'POST', body: { ...e, tz: -new Date().getTimezoneOffset() } });
 
 // ---------- data ----------
 async function loadConfig() {
@@ -752,7 +766,7 @@ async function saveModal() {
 // ---------- team report ----------
 async function loadTeam() {
   const from = teamWeek, to = addDays(teamWeek, 7);
-  const [list, wk, c] = await Promise.all([api(`/api/entries?from=${from}&to=${to}`), api('/api/weeks'), api('/api/config')]);
+  const [list, wk, c, invoices] = await Promise.all([api(`/api/entries?from=${from}&to=${to}`), api('/api/weeks'), api('/api/config'), api('/api/invoices')]);
   weeks = wk; Object.assign(cfg, c);
   const fmt = new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric' });
   const rf = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', year: 'numeric' });
@@ -782,11 +796,17 @@ async function loadTeam() {
       <td><input type="number" min="0" max="100" step="0.5" data-super="${esc(u)}" value="${pr.super ?? ''}" placeholder="0" style="width:70px"></td>
       <td><input type="number" min="0" max="24" step="0.5" data-goal="${esc(u)}" value="${pr.goal ?? ''}" placeholder="—"></td>
       <td>${gone ? '' : pr.hasCode ? `<button data-act="code" data-has="1" data-u="${esc(u)}" title="Make a new code (the old one stops working)">New code</button>` : `<button class="red" data-act="code" data-u="${esc(u)}">Make code</button>`}</td>
-      <td><span class="badge ${st}">${{ open: 'Not submitted', submitted: 'Submitted', approved: 'Approved ✓' }[st]}</span></td><td><div class="acts-cell">${btns}
+      <td><span class="badge ${st}">${{ open: 'Not submitted', submitted: 'Submitted', approved: 'Approved ✓' }[st]}</span>${(i => i ? `<br><span class="hint" title="${esc(i.number)}">Invoice received ${new Date(i.sentAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}</span>` : '')(invoices.find(i => i.user === u && sameWeek(i.start, fortnightOf(from))))}</td><td><div class="acts-cell">${btns}
       ${gone ? `<span class="badge">Removed</span><button data-act="restore" data-u="${esc(u)}">Restore</button>`
         : `<button data-act="rename" data-u="${esc(u)}" title="Rename">✎</button><button data-act="remove" data-u="${esc(u)}" title="Remove" class="del">✕</button>`}</div></td></tr>`;
   });
   $('#pTable').innerHTML = p;
+  // submitted weeks waiting for approval, whichever week is on screen
+  const waiting = weeks.filter(w => w.status === 'submitted').sort((a, b) => a.start - b.start), df = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
+  $('#tPending').hidden = !waiting.length;
+  $('#tPending').innerHTML = '<b>Waiting for your approval:</b> ' + waiting.map(w => { const ws = startOfWeek(w.start + 36 * H); return `${esc(w.user)}, ${df.format(ws)} – ${df.format(addDays(ws, 6))} <button class="link" data-goweek="${ws}">Open</button>`; }).join(' · ');
+  $('#tNotifyLogged').value = cfg.settings.notifyLogged || 'each'; $('#tNotifySubmit').value = cfg.settings.notifySubmit || 'on';
+  $('#tNotifyNote').textContent = `Emails go to ${cfg.settings.invoiceToEmail || 'the address above'}. Time is grouped, so you get one email about 10 minutes after someone stops logging. Submitted invoices are always emailed to you.`;
   $('#tInvName').value = cfg.settings.invoiceToName || ''; $('#tInvEmail').value = cfg.settings.invoiceToEmail || '';
   $('#tPayStart').value = cfg.settings.payStart || '';
   const hidden = (cfg.archivedUsers || []).filter(u => !people.includes(u));
@@ -1001,7 +1021,7 @@ $('#back').onclick = e => { if (e.target === $('#back')) closeModal(); };
 document.addEventListener('keydown', e => {
   if (e.key === 'Escape') { closeModal(); $('#invoiceBack').classList.remove('on'); $('#catsBack').classList.remove('on'); }
   if (e.key === 'Enter' && $('#back').classList.contains('on') && e.target.tagName !== 'SELECT') saveModal();
-  if (e.key === 'n' && !/INPUT|SELECT/.test(e.target.tagName) && !$('#back').classList.contains('on')) { e.preventDefault(); $('#desc').focus(); }
+  if (e.key === 'n' && !e.metaKey && !e.ctrlKey && !/INPUT|SELECT|TEXTAREA/.test(e.target.tagName) && !document.querySelector('.back.on:not([hidden])')) { e.preventDefault(); $('#desc').focus(); }
 });
 
 // drag on calendar to add time; click an entry to edit
@@ -1050,7 +1070,7 @@ async function openInvoice() {
   const fs = fortnightOf(viewStart);
   inv = await api(`/api/invoice?user=${encodeURIComponent(user)}&start=${fs}&start2=${addDays(fs, 7)}`);
   $('#invDetails').value = inv.details;
-  renderInvoice();
+  renderInvoice(); showSent();
   $('#invoiceBack').classList.add('on');
 }
 function invoiceData() {
@@ -1089,26 +1109,28 @@ function renderInvoice() {
     </div>
     ${inv.rate ? '' : '<p style="color:var(--ac)">No hourly rate is set for you yet — ask your manager to add it, then reopen this invoice.</p>'}`;
 }
-function emailInvoice() {
-  const d = invoiceData(), to = inv.settings, det = $('#invDetails').value.trim();
-  const period = `${longDate(inv.start)} – ${longDate(addDays(inv.start, 13))}`;
-  const body = [
-    `Hi,`, ``, `Please find my invoice ${d.number} for ${period}.`, ``,
-    ...d.days.map(x => `${dayName(x.date)}: ${x.hours.toFixed(2)} h — ${x.acts}`), ``,
-    `Total hours: ${d.hours.toFixed(2)}`,
-    `Wages (${d.hours.toFixed(2)} h × ${money(inv.rate)}): ${money(d.wages)}`,
-    `Superannuation (${inv.super}%): ${money(d.sup)}`,
-    `Total: ${money(d.total)}`, ``,
-    `The PDF invoice is attached.`, ``, `Thanks,`, inv.user, ...(det ? [det] : []),
-  ].join('\n');
-  const url = 'https://mail.google.com/mail/?view=cm&fs=1' + `&to=${encodeURIComponent(to.invoiceToEmail || '')}`
-    + `&su=${encodeURIComponent(`Invoice ${d.number} — ${inv.user} — ${period}`)}&body=${encodeURIComponent(body)}`;
-  window.open(url, '_blank', 'noopener');
+function showSent() {
+  const mgr = cfg.role === 'manager';
+  $('#invSend').hidden = $('#invSteps').hidden = mgr;
+  $('#invSend').textContent = inv.sentAt ? '✉ Submit again' : '✉ Submit invoice'; $('#invSend').className = inv.sentAt ? '' : 'red';
+  $('#invStatus').hidden = !inv.sentAt;
+  if (inv.sentAt) $('#invStatus').textContent = `Invoice submitted ${new Date(inv.sentAt).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })} ✓`;
+}
+async function submitInvoice() {
+  const details = $('#invDetails').value.trim(), btn = $('#invSend');
+  if (!details) { alert('Add your ABN, address and bank details first, so your invoice can be paid.'); return $('#invDetails').focus(); }
+  if (inv.sentAt && !confirm('You have already submitted this invoice. Send it again?')) return;
+  btn.disabled = true; btn.textContent = 'Sending…';
+  try {
+    await api('/api/profile', { method: 'POST', body: { name: inv.user, details } });
+    const r = await api('/api/invoice', { method: 'POST', body: { user: inv.user, start: inv.start, start2: inv.weeks[1] } });
+    if (inv) inv.sentAt = r.sentAt;
+  } catch {} finally { btn.disabled = false; if (inv) showSent(); }
 }
 $('#invoiceBtn').onclick = openInvoice;
 $('#invClose').onclick = () => { $('#invoiceBack').classList.remove('on'); inv = null; };
 $('#invPdf').onclick = () => { const t = document.title; document.title = invoiceData().number; window.print(); document.title = t; };
-$('#invEmail').onclick = emailInvoice;
+$('#invSend').onclick = submitInvoice;
 $('#invDetails').oninput = () => inv && renderInvoice();
 $('#invDetails').onchange = () => api('/api/profile', { method: 'POST', body: { name: inv.user, details: $('#invDetails').value } });
 const saveInvTo = () => api('/api/settings', { method: 'POST', body: { invoiceToName: $('#tInvName').value, invoiceToEmail: $('#tInvEmail').value } }).then(loadConfig);
@@ -1116,6 +1138,14 @@ $('#tInvName').onchange = saveInvTo; $('#tInvEmail').onchange = saveInvTo;
 $('#tPayStart').onchange = () => { const v = $('#tPayStart').value; if (!v) return; const d = new Date(v + 'T00:00'); const mon = dateStr(startOfWeek(d.getTime()));
   if (mon !== v) { $('#tPayStart').value = mon; alert('Pay fortnights start on a Monday, so this was moved to ' + mon + '.'); }
   api('/api/settings', { method: 'POST', body: { payStart: mon } }).then(loadConfig); };
+
+for (const [id, key] of [['#tNotifyLogged', 'notifyLogged'], ['#tNotifySubmit', 'notifySubmit']])
+  $(id).onchange = () => api('/api/settings', { method: 'POST', body: { [key]: $(id).value } }).then(loadConfig);
+$('#tNotifyTest').onclick = async () => {
+  const b = $('#tNotifyTest'); b.disabled = true;
+  try { const r = await api('/api/notify-test', { method: 'POST', body: {} }); alert(`Test email sent to ${r.to}.`); } catch {} finally { b.disabled = false; }
+};
+$('#tPending').onclick = e => { const b = e.target.closest('[data-goweek]'); if (b) { teamWeek = +b.dataset.goweek; loadTeam(); } };
 
 $('#helpStart').onclick = () => $('#tabMe').click();
 
