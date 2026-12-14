@@ -23,12 +23,12 @@ export async function settingsOf(env, defaults = {}) {
 const money = (n, cur) => new Intl.NumberFormat('en-AU', { style: 'currency', currency: cur || 'AUD' }).format(n);
 
 // ---------- look ----------
-const layout = (title, inner, env, button = 'Open ZION Time') => `<div style="background:#f4f4f2;padding:24px 12px;font-family:'DM Sans',Arial,sans-serif;color:#27272c;font-size:15px;line-height:1.5">
+const layout = (title, inner, env, button = 'Open ZION Time', hash = '') => `<div style="background:#f4f4f2;padding:24px 12px;font-family:'DM Sans',Arial,sans-serif;color:#27272c;font-size:15px;line-height:1.5">
 <div style="max-width:620px;margin:0 auto;background:#fff;border:1px solid #e4e4e0;border-radius:12px;padding:26px 24px">
 <div style="font-weight:700;font-size:13px;letter-spacing:.04em"><span style="color:#d2402f">ZION</span> TIME</div>
 <h1 style="font-family:Poppins,Arial,sans-serif;font-size:21px;line-height:1.3;margin:10px 0 14px">${title}</h1>
 ${inner}
-${button ? `<p style="margin:22px 0 0"><a href="${esc(env.APP_URL)}" style="background:#151b1f;color:#fff;text-decoration:none;padding:10px 16px;border-radius:8px;display:inline-block;font-weight:700">${button}</a></p>` : ''}
+${button ? `<p style="margin:22px 0 0"><a href="${esc(env.APP_URL + hash)}" style="background:#151b1f;color:#fff;text-decoration:none;padding:10px 16px;border-radius:8px;display:inline-block;font-weight:700">${button}</a></p>` : ''}
 </div></div>`;
 const th = (s, right) => `<th style="background:#151b1f;color:#fff;font-size:12px;padding:8px 10px;text-align:${right ? 'right' : 'left'}">${s}</th>`;
 const td = (s, right) => `<td style="padding:8px 10px;border-bottom:1px solid #e4e4e0;vertical-align:top;text-align:${right ? 'right;white-space:nowrap' : 'left'}">${s}</td>`;
@@ -106,10 +106,18 @@ export async function weekEmail(env, person, start, end) {
   const mon = weekMonday(start), total = results.reduce((s, e) => s + e.end_ms - e.start_ms, 0), by = {};
   results.forEach(e => { by[e.category || 'No activity'] = (by[e.category || 'No activity'] || 0) + e.end_ms - e.start_ms; });
   const rows = Object.entries(by).sort((a, b) => b[1] - a[1]), period = `${longDate(mon)} – ${longDate(mon + 6 * D)}`;
+  // The pay fortnight this week is in, and where its other week is up to.
+  const anchor = mondayOf(Date.parse((await settingsOf(env)).payStart || '') || mon), fort = anchor + Math.floor((mon - anchor) / (14 * D)) * 14 * D;
+  const otherMon = fort === mon ? mon + 7 * D : fort, oStart = start + otherMon - mon;
+  const other = await env.DB.prepare('SELECT status FROM weeks WHERE person = ? AND ABS(start_ms - ?) < 129600000').bind(person, oStart).first();
+  const oMs = (await env.DB.prepare('SELECT COALESCE(SUM(end_ms - start_ms), 0) AS ms FROM entries WHERE person = ? AND end_ms IS NOT NULL AND start_ms >= ? AND start_ms < ?').bind(person, oStart, oStart + 7 * D).first()).ms;
+  const oState = other?.status === 'approved' ? `${hm(oMs)}, approved` : other?.status === 'submitted' ? `${hm(oMs)}, also waiting for your approval` : Date.now() < oStart + 7 * D ? `${hm(oMs)} so far, not submitted yet` : oMs ? `${hm(oMs)}, not submitted` : 'no time logged, nothing to approve';
+  const short = l => fmt(l, { day: 'numeric', month: 'short' }), fortnight = `${short(fort)} – ${short(fort + 13 * D)}`, otherWeek = `${short(otherMon)} – ${short(otherMon + 6 * D)}`;
+  const hash = `#approve=${new Date(mon).toISOString().slice(0, 10)}`;
   return {
     subject: `${person} submitted a week to approve: ${hm(total)}`,
-    html: layout(`${esc(person)} submitted a week`, `<p>${period}<br><b>${hm(total)}</b> in total, waiting for your approval.</p>${table([['Activity'], ['Time', 1]], rows.map(([k, v]) => [td(esc(k)), td(hm(v), 1)]))}<p style="color:#686872">In the Team report, this week is at the top under "Waiting for your approval".</p>`, env, 'Review and approve'),
-    text: `${person} submitted a week: ${period}\nTotal: ${hm(total)}\n${rows.map(([k, v]) => `- ${k}: ${hm(v)}`).join('\n')}\n\nApprove it in the Team report: ${env.APP_URL}`,
+    html: layout(`${esc(person)} submitted a week`, `<p>${period}<br><b>${hm(total)}</b> in total, waiting for your approval.</p>${table([['Activity'], ['Time', 1]], rows.map(([k, v]) => [td(esc(k)), td(hm(v), 1)]))}<p><b>Pay fortnight:</b> ${fortnight}<br><b>Other week</b> (${otherWeek}): ${oState}</p><p style="color:#686872">The button opens this week in the Team report. Click Approve next to ${esc(person)}.</p>`, env, 'Review and approve', hash),
+    text: `${person} submitted a week: ${period}\nTotal: ${hm(total)}\n${rows.map(([k, v]) => `- ${k}: ${hm(v)}`).join('\n')}\n\nPay fortnight: ${fortnight}\nOther week (${otherWeek}): ${oState}\n\nReview and approve: ${env.APP_URL}/${hash}`,
   };
 }
 

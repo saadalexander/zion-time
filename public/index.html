@@ -804,7 +804,7 @@ async function loadTeam() {
   // submitted weeks waiting for approval, whichever week is on screen
   const waiting = weeks.filter(w => w.status === 'submitted').sort((a, b) => a.start - b.start), df = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
   $('#tPending').hidden = !waiting.length;
-  $('#tPending').innerHTML = '<b>Waiting for your approval:</b> ' + waiting.map(w => { const ws = startOfWeek(w.start + 36 * H); return `${esc(w.user)}, ${df.format(ws)} – ${df.format(addDays(ws, 6))} <button class="link" data-goweek="${ws}">Open</button>`; }).join(' · ');
+  $('#tPending').innerHTML = '<b>Waiting for your approval:</b> ' + waiting.map(w => { const ws = startOfWeek(w.start + 36 * H); return `${esc(w.user)}, ${df.format(ws)} – ${df.format(addDays(ws, 6))} <button class="link" data-goweek="${ws}">Open</button>`; }).join(' · ') + ' · <button class="link" data-mailpending>Email me these</button>';
   $('#tNotifyLogged').value = cfg.settings.notifyLogged || 'each'; $('#tNotifySubmit').value = cfg.settings.notifySubmit || 'on';
   $('#tNotifyNote').textContent = `Emails go to ${cfg.settings.invoiceToEmail || 'the address above'}. Time is grouped, so you get one email about 10 minutes after someone stops logging. Submitted invoices are always emailed to you.`;
   $('#tInvName').value = cfg.settings.invoiceToName || ''; $('#tInvEmail').value = cfg.settings.invoiceToEmail || '';
@@ -1145,7 +1145,10 @@ $('#tNotifyTest').onclick = async () => {
   const b = $('#tNotifyTest'); b.disabled = true;
   try { const r = await api('/api/notify-test', { method: 'POST', body: {} }); alert(`Test email sent to ${r.to}.`); } catch {} finally { b.disabled = false; }
 };
-$('#tPending').onclick = e => { const b = e.target.closest('[data-goweek]'); if (b) { teamWeek = +b.dataset.goweek; loadTeam(); } };
+$('#tPending').onclick = async e => {
+  const mail = e.target.closest('[data-mailpending]');
+  if (mail) { mail.disabled = true; try { const r = await api('/api/notify-pending', { method: 'POST', body: {} }); alert(r.waiting ? 'Queued. They will be emailed shortly.' : `Sent ${r.weeks} email${r.weeks === 1 ? '' : 's'} to ${cfg.settings.invoiceToEmail}.`); } catch {} mail.disabled = false; return; }
+  const b = e.target.closest('[data-goweek]'); if (b) { teamWeek = +b.dataset.goweek; loadTeam(); } };
 
 $('#helpStart').onclick = () => $('#tabMe').click();
 
@@ -1159,7 +1162,9 @@ async function boot() {
   $('#helpMgr').hidden = !mgr;
   await load();
   $('#scroll').scrollTop = 7 * 48;
-  if (!localStorage.zHelpSeen) $('#tabHelp').click();
+  const go = location.hash.match(/^#approve=(\d{4})-(\d{2})-(\d{2})$/); // the button in an approval email
+  if (go && mgr) { teamWeek = startOfWeek(new Date(+go[1], go[2] - 1, +go[3]).getTime()); history.replaceState(null, '', location.pathname); $('#tabTeam').click(); }
+  else if (!localStorage.zHelpSeen) $('#tabHelp').click();
 }
 $('#loginForm').onsubmit = signIn;
 $('#signOut').onclick = async () => { await fetch('/api/logout', { method: 'POST' }); location.reload(); };

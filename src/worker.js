@@ -327,6 +327,15 @@ async function api(req, env, url, ctx) {
     const { results } = await (manager ? env.DB.prepare('SELECT * FROM invoices') : env.DB.prepare('SELECT * FROM invoices WHERE person = ?').bind(me)).all();
     return json(results.map(r => ({ user: r.person, start: r.start_ms, number: r.number, total: r.total, sentAt: r.sent_at })));
   }
+  if (p === '/api/notify-pending' && method === 'POST') {
+    // Email the manager every week that is waiting for approval.
+    if (!manager) return fail(403, 'Only a manager can do that.');
+    const { results } = await env.DB.prepare("SELECT * FROM weeks WHERE status = 'submitted' ORDER BY start_ms").all();
+    for (const w of results) await queued(env, await weekEmail(env, w.person, w.start_ms, w.end_ms)).run();
+    await flush(env);
+    const left = (await env.DB.prepare('SELECT COUNT(*) AS n FROM outbox').first()).n;
+    return json({ ok: true, weeks: results.length, waiting: left });
+  }
   if (p === '/api/notify-test' && method === 'POST') {
     if (!manager) return fail(403, 'Only a manager can do that.');
     const to = (await settingsOf(env)).invoiceToEmail;
