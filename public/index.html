@@ -86,11 +86,15 @@
   th, td { padding:9px 12px; border-bottom:1px solid var(--line); text-align:right; font-variant-numeric:tabular-nums; }
   th:first-child, td:first-child { text-align:left; } th { font-size:12px; color:#fff; background:var(--dk); font-weight:700; border-color:var(--dk); }
   tr.tot td { font-weight:700; }
-  /* hours table: person, then their activities, then each task with its times */
-  #tTable td { vertical-align:top; } #tTable tr.who td { background:var(--bg); font-weight:700; }
-  #tTable tr.act td { padding-top:8px; padding-bottom:8px; } #tTable tr.act td:first-child { padding-left:26px; }
-  #tTable tr.task td { padding-top:5px; padding-bottom:7px; color:var(--mut); font-size:13px; } #tTable tr.task td:first-child { padding-left:44px; max-width:320px; overflow-wrap:anywhere; white-space:normal; }
-  #tTable tr.inner td { border-bottom-color:transparent; }
+  /* hours table: each person, then a week grid of their tasks (taller block = more hours) */
+  #tTable { table-layout:fixed; } #tTable th:first-child { width:27%; } #tTable th, #tTable td { padding-left:8px; padding-right:8px; } #tTable th:first-child, #tTable td:first-child { padding-left:12px; }
+  #tTable th.day, #tTable td.day { text-align:center; } #tTable tr.who td { background:var(--bg); font-weight:700; }
+  #tTable tr.task td { vertical-align:bottom; padding-top:10px; padding-bottom:0; height:44px; } #tTable tr.task td:first-child { padding-left:22px; padding-bottom:9px; white-space:normal; overflow-wrap:anywhere; }
+  #tTable tr.task td.sum { padding-bottom:9px; font-weight:700; } #tTable tr.task td.share { padding-bottom:13px; }
+  #tTable .name { padding-left:17px; text-indent:-17px; }
+  #tTable .sub { color:var(--mut); font-size:12px; line-height:1.35; padding-left:17px; }
+  #tTable .blk { border-radius:4px 4px 0 0; margin:4px auto 0; max-width:56px; } #tTable .none { height:2px; background:var(--line); margin:0 auto; max-width:56px; }
+  #tTable .meter { display:flex; align-items:center; gap:10px; font-size:12px; color:var(--mut); } #tTable .meter div { flex:1; height:8px; border-radius:4px; background:var(--line); overflow:hidden; } #tTable .meter i { display:block; height:100%; }
   #tTable small { display:block; font-size:11px; white-space:nowrap; }
   .team td input[type=number] { width:90px; text-align:right; }
   .acts-cell { display:flex; gap:6px; justify-content:flex-end; }
@@ -252,7 +256,7 @@
     <button id="tPrev">‹</button><button id="tToday">This week</button><button id="tNext">›</button>
     <span class="title" id="tTitle"></span><div class="grow"></div>
     <label class="hint" for="tDetail">Show</label>
-    <select id="tDetail"><option value="tasks">Activities and tasks</option><option value="acts">Activities only</option><option value="totals">Totals only</option></select>
+    <select id="tDetail"><option value="grid">Week grid</option><option value="times">Week grid with times</option><option value="totals">Totals only</option></select>
     <button id="csv" class="pri">Export CSV</button>
   </div>
   <p class="hint" style="margin:0 0 10px">Hours and pay for everyone this week. <b>To pay staff:</b> they click <b>Submit week</b> → you click <b>Approve</b> below → they get an <b>Invoice</b> button and submit one invoice per fortnight, which is emailed to you.</p>
@@ -326,7 +330,7 @@
 
     <h3><i>3</i>Timer bar — "What are you working on?"</h3>
     <ol>
-      <li>Type what you're doing, e.g. <em>Client call — Jane</em>.</li>
+      <li>Type what you're doing, e.g. <em>Client call — Jane</em>. <b>Working on a module?</b> Log one module at a time and start with its number, e.g. <em>Module 4: iron studies</em>, so your time adds up per module.</li>
       <li>Pick an <b>activity</b> from the drop-down next to it.</li>
       <li>Press <b>▶</b> or <kbd>Enter</kbd> to start. The clock counts up.</li>
       <li>Press the red <b>■</b> when you finish. The time appears on the calendar.</li>
@@ -384,7 +388,7 @@
     <div id="helpMgr" hidden>
       <h3><i>M</i>Managers — Team report tab</h3>
       <ul>
-        <li><b>Top table</b>: everyone's hours per day, wages, super and total cost. Under each person are their activities and each task with the times worked (your local time). Use <b>Show</b> to see less. Use <b>‹ ›</b> to change weeks and <b>Export CSV</b> for payroll.</li>
+        <li><b>Top table</b>: everyone's hours per day, wages, super and total cost. Under each person is a week grid: one row per task, with taller blocks for longer sessions and its share of their week. Anything that names one module (like "Module 4: iron studies") is grouped under that module. Hover over a block for the times (your local time), or use <b>Show</b> to always see them. Use <b>‹ ›</b> to change weeks and <b>Export CSV</b> for payroll.</li>
         <li><b>Approvals</b>: click <b>Approve</b> on submitted weeks (or <b>Send back</b>). <b>Reopen</b> unlocks an approved week.</li>
         <li>Set each person's <b>hourly rate</b>, <b>super %</b> and <b>daily goal</b>. Add people, rename them (✎) or remove them (✕). History is kept.</li>
         <li><b>Login code</b>: click <b>Make code</b> to create someone's personal passcode, then send it to them. It's shown once. <b>New code</b> replaces it and signs them out (use it if a code is lost or shared). As manager, <b>Tracking as</b> lets you view anyone's time.</li>
@@ -772,6 +776,30 @@ async function saveModal() {
 }
 
 // ---------- team report ----------
+// One row per task, biggest first. Anything naming a single module ("Module 4: iron studies") is grouped under that
+// module; other tasks are grouped by what was typed, or by activity when nothing was typed.
+const TASK_COLORS = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2']; // no red: it reads as a warning
+function taskRows(es, from, to) {
+  const rows = new Map();
+  es.forEach(e => {
+    const ms = overlap(e, from, to); if (ms <= 0) return;
+    const desc = e.desc.trim().replace(/\s+/g, ' '), mods = [...new Set([...desc.matchAll(/\bmodules?\s*#?(\d+)(?:\s*(?:,|&|\+|and|-|–|to)\s*(\d+)\b)?/gi)].flatMap(m => [m[1], m[2]]).filter(Boolean).map(Number))];
+    const name = mods.length === 1 ? `Module ${mods[0]}` : desc || e.cat || 'No description', key = name.toLowerCase();
+    const r = rows.get(key) || { name, es: [], ms: 0, cats: new Set(), typed: new Set() };
+    r.es.push(e); r.ms += ms; if (e.cat && e.cat.toLowerCase() !== key) r.cats.add(e.cat);
+    if (desc && desc.toLowerCase() !== key) r.typed.add(desc);
+    rows.set(key, r);
+  });
+  const used = new Set();
+  return [...rows.entries()].sort((a, b) => b[1].ms - a[1].ms).map(([key, r]) => {
+    // the same task keeps the same colour from week to week, unless two tasks in one week would clash
+    const mod = key.match(/^module (\d+)$/);
+    let i = (mod ? +mod[1] + 3 : [...key].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7)) % TASK_COLORS.length;
+    if (used.size < TASK_COLORS.length) while (used.has(i)) i = (i + 1) % TASK_COLORS.length;
+    used.add(i);
+    return { ...r, color: TASK_COLORS[i], sub: [[...r.cats].join(', '), ...r.typed].filter(Boolean).join(' · ') };
+  });
+}
 async function loadTeam() {
   const from = teamWeek, to = addDays(teamWeek, 7);
   const [list, wk, c, invoices] = await Promise.all([api(`/api/entries?from=${from}&to=${to}`), api('/api/weeks'), api('/api/config'), api('/api/invoices')]);
@@ -784,29 +812,28 @@ async function loadTeam() {
   const cell = (u, a, b) => list.filter(e => e.user === u).reduce((s, e) => s + overlap(e, a, b), 0);
 
   // hours per person per day, with pay
-  let t = `<tr><th>Person</th>${dayList.map(d => `<th>${fmt.format(d)}</th>`).join('')}<th>Hours</th><th>Wages</th><th>Super</th><th>Total cost</th></tr>`;
+  // tallest block in the week sets the scale for everyone, so blocks can be compared between people
+  const longest = Math.max(1, ...people.flatMap(u => taskRows(list.filter(e => e.user === u), from, to).flatMap(r => dayList.map(d => r.es.reduce((s, e) => s + overlap(e, d, addDays(d, 1)), 0) / H))));
+  const px = Math.min(18, 80 / longest);
+  let t = `<tr><th>Person</th>${dayList.map(d => `<th class="day">${fmt.format(d)}</th>`).join('')}<th>Hours</th><th>Wages</th><th>Super</th><th>Total cost</th></tr>`;
   let payTot = 0, supTot = 0;
-  const detail = localStorage.zTeamDetail || 'tasks'; $('#tDetail').value = detail;
+  const detail = localStorage.zTeamView || 'grid'; $('#tDetail').value = detail;
   people.forEach(u => {
     const tot = cell(u, from, to), pay = tot / H * (profile(u).rate || 0), sup = pay * (profile(u).super || 0) / 100; payTot += pay; supTot += sup;
-    const mine = list.filter(e => e.user === u && overlap(e, from, to) > 0), sum = (es, a, b) => es.reduce((s, e) => s + overlap(e, a, b), 0);
-    t += `<tr class="who"><td>${esc(u)}</td>${dayList.map(d => { const v = cell(u, d, addDays(d, 1)); return `<td>${v ? hrs(v) : '–'}</td>`; }).join('')}<td>${hrs(tot)}</td>${profile(u).rate ? `<td>${money(pay)}</td><td>${money(sup)}</td><td>${money(pay + sup)}</td>` : '<td><span class="hint">no rate</span></td><td></td><td></td>'}</tr>`;
+    const sum = (es, a, b) => es.reduce((s, e) => s + overlap(e, a, b), 0);
+    t += `<tr class="who"><td>${esc(u)}</td>${dayList.map(d => { const v = cell(u, d, addDays(d, 1)); return `<td class="day">${v ? hrs(v) : '–'}</td>`; }).join('')}<td>${hrs(tot)}</td>${profile(u).rate ? `<td>${money(pay)}</td><td>${money(sup)}</td><td>${money(pay + sup)}</td>` : '<td><span class="hint">no rate</span></td><td></td><td></td>'}</tr>`;
     if (detail === 'totals') return;
-    // how those hours were spent: biggest activity first, then each task under it with the times worked
-    const group = (es, key) => [...es.reduce((m, e) => m.set(key(e), [...(m.get(key(e)) || []), e]), new Map())].sort((a, b) => sum(b[1], from, to) - sum(a[1], from, to));
-    group(mine, e => e.cat).forEach(([cat, es]) => {
-      const total = sum(es, from, to), tasks = detail === 'tasks' ? group(es, e => e.desc.trim()) : [];
-      t += `<tr class="act${tasks.length ? ' inner' : ''}"><td><span class="dot" style="background:${color(cat)}"></span> ${esc(cat || 'No activity')}</td>${dayList.map(d => { const v = sum(es, d, addDays(d, 1)); return `<td>${v ? hrs(v) : ''}</td>`; }).join('')}<td>${hrs(total)}</td><td><span class="hint">${Math.round(100 * total / tot)}% of hours</span></td><td></td><td></td></tr>`;
-      tasks.forEach(([desc, ts], i) => {
-        t += `<tr class="task${i < tasks.length - 1 ? ' inner' : ''}"><td>${desc ? esc(desc) : '<i>No description</i>'}</td>${dayList.map(d => {
-          const b = addDays(d, 1), on = ts.filter(e => overlap(e, d, b) > 0).sort((x, y) => x.start - y.start);
-          return `<td>${on.length ? hrs(sum(on, d, b)) + on.map(e => `<small>${timeStr(Math.max(e.start, d))}–${e.end === null ? 'now' : timeStr(Math.min(e.end, b))}</small>`).join('') : ''}</td>`;
-        }).join('')}<td>${hrs(sum(ts, from, to))}</td><td></td><td></td><td></td></tr>`;
-      });
+    taskRows(list.filter(e => e.user === u), from, to).forEach(r => {
+      const share = Math.round(100 * r.ms / tot), short = ms => String(Math.round(ms / H * 100) / 100);
+      t += `<tr class="task"><td><div class="name"><span class="dot" style="background:${r.color};margin-right:8px"></span>${esc(r.name)}</div><div class="sub">${esc(r.sub)}</div></td>${dayList.map(d => {
+        const b = addDays(d, 1), on = r.es.filter(e => overlap(e, d, b) > 0).sort((x, y) => x.start - y.start), v = sum(on, d, b);
+        const times = on.map(e => `${timeStr(Math.max(e.start, d))}–${e.end === null ? 'now' : timeStr(Math.min(e.end, b))}`);
+        return v ? `<td class="day" title="${esc(`${r.name}, ${times.join(', ')}`)}">${short(v)}${detail === 'times' ? times.map(x => `<small style="color:var(--mut)">${x}</small>`).join('') : ''}<div class="blk" style="height:${Math.max(4, Math.round(v / H * px))}px;background:${r.color}"></div></td>` : '<td class="day"><div class="none"></div></td>';
+      }).join('')}<td class="sum">${short(r.ms)}</td><td class="share" colspan="3"><div class="meter"><div><i style="width:${share}%;background:${r.color}"></i></div>${share < 1 ? 'under 1' : share}%</div></td></tr>`;
     });
   });
   const all = list.reduce((s, e) => s + overlap(e, from, to), 0);
-  t += `<tr class="tot"><td>Team total</td>${dayList.map(d => `<td>${hrs(list.reduce((s, e) => s + overlap(e, d, addDays(d, 1)), 0))}</td>`).join('')}<td>${hrs(all)}</td><td>${money(payTot)}</td><td>${money(supTot)}</td><td>${money(payTot + supTot)}</td></tr>`;
+  t += `<tr class="tot"><td>Team total</td>${dayList.map(d => `<td class="day">${hrs(list.reduce((s, e) => s + overlap(e, d, addDays(d, 1)), 0))}</td>`).join('')}<td>${hrs(all)}</td><td>${money(payTot)}</td><td>${money(supTot)}</td><td>${money(payTot + supTot)}</td></tr>`;
   $('#tTable').innerHTML = t;
 
   // approvals + rates + goals
@@ -978,7 +1005,7 @@ $('#mode').onchange = () => { mode = $('#mode').value; viewStart = mode === 'day
 $('#prev').onclick = () => { viewStart = addDays(viewStart, -range().days); load(); };
 $('#next').onclick = () => { viewStart = addDays(viewStart, range().days); load(); };
 $('#today').onclick = () => { viewStart = mode === 'day' ? startOfDay(Date.now()) : startOfWeek(Date.now()); load(); };
-$('#tDetail').onchange = () => { localStorage.zTeamDetail = $('#tDetail').value; loadTeam(); };
+$('#tDetail').onchange = () => { localStorage.zTeamView = $('#tDetail').value; loadTeam(); };
 $('#tPrev').onclick = () => { teamWeek = addDays(teamWeek, -7); loadTeam(); };
 $('#tNext').onclick = () => { teamWeek = addDays(teamWeek, 7); loadTeam(); };
 $('#tToday').onclick = () => { teamWeek = startOfWeek(Date.now()); loadTeam(); };
