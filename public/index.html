@@ -87,6 +87,7 @@
   th:first-child, td:first-child { text-align:left; } th { font-size:12px; color:#fff; background:var(--dk); font-weight:700; border-color:var(--dk); }
   tr.tot td { font-weight:700; }
   /* hours table: each person, then a week grid of their tasks (taller block = more hours) */
+  #pTable tr.flash td { background:#fbe9e6; transition:background .3s; } #pTable tr td { transition:background 1.2s; }
   #tTable { table-layout:fixed; } #tTable th:first-child { width:27%; } #tTable th, #tTable td { padding-left:8px; padding-right:8px; } #tTable th:first-child, #tTable td:first-child { padding-left:12px; }
   #tTable th.day, #tTable td.day { text-align:center; } #tTable tr.who td { background:var(--bg); font-weight:700; }
   #tTable tr.task td { vertical-align:bottom; padding-top:10px; padding-bottom:0; height:44px; } #tTable tr.task td:first-child { padding-left:22px; padding-bottom:9px; white-space:normal; overflow-wrap:anywhere; }
@@ -837,10 +838,13 @@ async function loadTeam() {
   $('#tTable').innerHTML = t;
 
   // approvals + rates + goals
+  // e.g. "7–13 Dec", or "30 Nov – 6 Dec" when the week crosses a month
+  const dm = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' }), last = addDays(from, 6);
+  const weekLabel = new Date(from).getMonth() === new Date(last).getMonth() ? `${new Date(from).getDate()}–${dm.format(last)}` : `${dm.format(from)} – ${dm.format(last)}`;
   let p = `<tr><th>Person</th><th>Hourly rate (${esc(cfg.settings.currency || 'AUD')})</th><th>Super %</th><th>Daily goal (h)</th><th>Login code</th><th>This week</th><th></th></tr>`;
   people.forEach(u => {
     const st = weekOf(u, from).status, pr = profile(u), gone = (cfg.archivedUsers || []).includes(u);
-    const btns = st === 'submitted' ? `<button class="pri" data-wk="approved" data-u="${esc(u)}">Approve</button><button data-wk="open" data-u="${esc(u)}">Send back</button>`
+    const btns = st === 'submitted' ? `<button class="pri" data-wk="approved" data-u="${esc(u)}" title="Approve ${esc(u)}'s hours for ${weekLabel}">Approve ${weekLabel}</button><button data-wk="open" data-u="${esc(u)}">Send back</button>`
       : st === 'approved' ? `<button data-wk="open" data-u="${esc(u)}">Reopen</button>` : '<span class="hint">Waiting for submission</span>';
     p += `<tr><td>${esc(u)}</td><td><input type="number" min="0" step="0.5" data-rate="${esc(u)}" value="${pr.rate ?? ''}" placeholder="0"></td>
       <td><input type="number" min="0" max="100" step="0.5" data-super="${esc(u)}" value="${pr.super ?? ''}" placeholder="0" style="width:70px"></td>
@@ -854,7 +858,7 @@ async function loadTeam() {
   // submitted weeks waiting for approval, whichever week is on screen
   const waiting = weeks.filter(w => w.status === 'submitted').sort((a, b) => a.start - b.start), df = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
   $('#tPending').hidden = !waiting.length;
-  $('#tPending').innerHTML = '<b>Waiting for your approval:</b> ' + waiting.map(w => { const ws = startOfWeek(w.start + 36 * H); return `${esc(w.user)}, ${df.format(ws)} – ${df.format(addDays(ws, 6))} <button class="link" data-goweek="${ws}">Open</button>`; }).join(' · ') + ' · <button class="link" data-mailpending>Email me these</button>';
+  $('#tPending').innerHTML = '<b>Waiting for your approval:</b> ' + waiting.map(w => { const ws = startOfWeek(w.start + 36 * H); return `${esc(w.user)}, ${df.format(ws)} – ${df.format(addDays(ws, 6))} <button class="link" data-goweek="${ws}" data-u="${esc(w.user)}">${sameWeek(w.start, from) ? 'Approve ↓' : 'Open'}</button>`; }).join(' · ') + ' · <button class="link" data-mailpending>Email me these</button>';
   $('#tNotifyLogged').value = cfg.settings.notifyLogged || 'each'; $('#tNotifySubmit').value = cfg.settings.notifySubmit || 'on';
   $('#tNotifyNote').textContent = `Emails go to ${cfg.settings.invoiceToEmail || 'the address above'}. Time is grouped, so you get one email about 10 minutes after someone stops logging. Submitted invoices are always emailed to you.`;
   $('#tInvName').value = cfg.settings.invoiceToName || ''; $('#tInvEmail').value = cfg.settings.invoiceToEmail || '';
@@ -1199,7 +1203,13 @@ $('#tNotifyTest').onclick = async () => {
 $('#tPending').onclick = async e => {
   const mail = e.target.closest('[data-mailpending]');
   if (mail) { mail.disabled = true; try { const r = await api('/api/notify-pending', { method: 'POST', body: {} }); alert(r.waiting ? 'Queued. They will be emailed shortly.' : `Sent ${r.weeks} email${r.weeks === 1 ? '' : 's'} to ${cfg.settings.invoiceToEmail}.`); } catch {} mail.disabled = false; return; }
-  const b = e.target.closest('[data-goweek]'); if (b) { teamWeek = +b.dataset.goweek; loadTeam(); } };
+  const b = e.target.closest('[data-goweek]'); if (b) { teamWeek = +b.dataset.goweek; await loadTeam(); showApprove(b.dataset.u); } };
+// Scroll to someone's Approve button and make it stand out for a moment.
+function showApprove(u) {
+  const btn = [...document.querySelectorAll('#pTable [data-wk="approved"]')].find(x => !u || x.dataset.u === u) || document.querySelector('#pTable');
+  const row = btn.closest('tr') || btn; row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  row.classList.add('flash'); setTimeout(() => row.classList.remove('flash'), 2400);
+}
 
 $('#helpStart').onclick = () => $('#tabMe').click();
 
@@ -1214,7 +1224,7 @@ async function boot() {
   await load();
   $('#scroll').scrollTop = 7 * 48;
   const go = location.hash.match(/^#approve=(\d{4})-(\d{2})-(\d{2})$/); // the button in an approval email
-  if (go && mgr) { teamWeek = startOfWeek(new Date(+go[1], go[2] - 1, +go[3]).getTime()); history.replaceState(null, '', location.pathname); $('#tabTeam').click(); }
+  if (go && mgr) { teamWeek = startOfWeek(new Date(+go[1], go[2] - 1, +go[3]).getTime()); history.replaceState(null, '', location.pathname); showTab('Team'); await loadTeam(); showApprove(); }
   else if (!localStorage.zHelpSeen) $('#tabHelp').click();
 }
 $('#loginForm').onsubmit = signIn;
