@@ -282,6 +282,8 @@
     <select id="tNotifyLogged"><option value="each">Email me as they log it</option><option value="daily">One summary a day, at 6pm</option><option value="off">Don't email me</option></select>
     <label class="hint" for="tNotifySubmit" style="margin-left:12px">When staff submit a week</label>
     <select id="tNotifySubmit"><option value="on">Email me</option><option value="off">Don't email me</option></select>
+    <label class="hint" for="tNotifyStaff" style="margin-left:12px">When you approve or send back a week</label>
+    <select id="tNotifyStaff"><option value="on">Email the staff member</option><option value="off">Don't email them</option></select>
     <button id="tNotifyTest">Send a test email</button>
   </div>
   <p class="hint" id="tNotifyNote"></p>
@@ -374,7 +376,7 @@
     </ul>
 
     <h3><i>8</i>End of the week — Submit week</h3>
-    <p>Go to the week, check the hours look right, then click <b>Submit week</b>. The week locks while it waits for approval. Need to fix something? Click <b>Withdraw</b>, make the change and submit again.</p>
+    <p>Go to the week, check the hours look right, then click <b>Submit week</b>. The week locks while it waits for approval. Need to fix something? Click <b>Withdraw</b>, make the change and submit again. You'll get an email when your manager approves the week, or sends it back with a note.</p>
     <img class="shot" src="/help/5-submit.jpg" alt="Submit week and the week status badge" loading="lazy" style="max-width:100%">
 
     <h3><i>9</i>Every fortnight — send your invoice</h3>
@@ -394,6 +396,7 @@
         <li>Set each person's <b>hourly rate</b>, <b>super %</b> and <b>daily goal</b>. Add people, rename them (✎) or remove them (✕). History is kept.</li>
         <li><b>Login code</b>: click <b>Make code</b> to create someone's personal passcode, then send it to them. It's shown once. <b>New code</b> replaces it and signs them out (use it if a code is lost or shared). As manager, <b>Tracking as</b> lets you view anyone's time.</li>
         <li><b>Staff invoices are sent to</b>: the name and email that invoices are addressed to. <b>Pay fortnights start on</b> sets which Monday each two-week invoice period starts on.</li>
+        <li><b>Email</b> (in each person's row): their address. When you approve a week they're emailed, and told when their invoice is ready. When you click <b>Send back</b> you can add a note saying what to change.</li>
         <li><b>Email notifications</b>: choose whether you're emailed as staff log time, once a day, or not at all, and when they submit a week. Submitted invoices are always emailed to you with the PDF.</li>
         <li><b>Activities</b>: add, recolour, rename or remove activities. The <b>For</b> column sets whether one is for <b>Everyone</b> or just one person. Staff manage their own under <b>✎ My activities</b>.</li>
       </ul>
@@ -841,7 +844,7 @@ async function loadTeam() {
   // e.g. "7–13 Dec", or "30 Nov – 6 Dec" when the week crosses a month
   const dm = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' }), last = addDays(from, 6);
   const weekLabel = new Date(from).getMonth() === new Date(last).getMonth() ? `${new Date(from).getDate()}–${dm.format(last)}` : `${dm.format(from)} – ${dm.format(last)}`;
-  let p = `<tr><th>Person</th><th>Hourly rate (${esc(cfg.settings.currency || 'AUD')})</th><th>Super %</th><th>Daily goal (h)</th><th>Login code</th><th>This week</th><th></th></tr>`;
+  let p = `<tr><th>Person</th><th>Hourly rate (${esc(cfg.settings.currency || 'AUD')})</th><th>Super %</th><th>Daily goal (h)</th><th style="text-align:left">Email</th><th>Login code</th><th>This week</th><th></th></tr>`;
   people.forEach(u => {
     const st = weekOf(u, from).status, pr = profile(u), gone = (cfg.archivedUsers || []).includes(u);
     const btns = st === 'submitted' ? `<button class="pri" data-wk="approved" data-u="${esc(u)}" title="Approve ${esc(u)}'s hours for ${weekLabel}">Approve ${weekLabel}</button><button data-wk="open" data-u="${esc(u)}">Send back</button>`
@@ -849,6 +852,7 @@ async function loadTeam() {
     p += `<tr><td>${esc(u)}</td><td><input type="number" min="0" step="0.5" data-rate="${esc(u)}" value="${pr.rate ?? ''}" placeholder="0"></td>
       <td><input type="number" min="0" max="100" step="0.5" data-super="${esc(u)}" value="${pr.super ?? ''}" placeholder="0" style="width:70px"></td>
       <td><input type="number" min="0" max="24" step="0.5" data-goal="${esc(u)}" value="${pr.goal ?? ''}" placeholder="—"></td>
+      <td style="text-align:left"><input type="email" data-email="${esc(u)}" value="${esc(pr.email || '')}" placeholder="For approval emails" style="width:100%;min-width:170px"></td>
       <td>${gone ? '' : pr.hasCode ? `<button data-act="code" data-has="1" data-u="${esc(u)}" title="Make a new code (the old one stops working)">New code</button>` : `<button class="red" data-act="code" data-u="${esc(u)}">Make code</button>`}</td>
       <td><span class="badge ${st}">${{ open: 'Not submitted', submitted: 'Submitted', approved: 'Approved ✓' }[st]}</span>${(i => i ? `<br><span class="hint" title="${esc(i.number)}">Invoice received ${new Date(i.sentAt).toLocaleDateString(undefined, { day: 'numeric', month: 'short' })}</span>` : '')(invoices.find(i => i.user === u && sameWeek(i.start, fortnightOf(from))))}</td><td><div class="acts-cell">${btns}
       ${gone ? `<span class="badge">Removed</span><button data-act="restore" data-u="${esc(u)}">Restore</button>`
@@ -859,8 +863,8 @@ async function loadTeam() {
   const waiting = weeks.filter(w => w.status === 'submitted').sort((a, b) => a.start - b.start), df = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
   $('#tPending').hidden = !waiting.length;
   $('#tPending').innerHTML = '<b>Waiting for your approval:</b> ' + waiting.map(w => { const ws = startOfWeek(w.start + 36 * H); return `${esc(w.user)}, ${df.format(ws)} – ${df.format(addDays(ws, 6))} <button class="link" data-goweek="${ws}" data-u="${esc(w.user)}">${sameWeek(w.start, from) ? 'Approve ↓' : 'Open'}</button>`; }).join(' · ') + ' · <button class="link" data-mailpending>Email me these</button>';
-  $('#tNotifyLogged').value = cfg.settings.notifyLogged || 'each'; $('#tNotifySubmit').value = cfg.settings.notifySubmit || 'on';
-  $('#tNotifyNote').textContent = `Emails go to ${cfg.settings.invoiceToEmail || 'the address above'}. Time is grouped, so you get one email about 10 minutes after someone stops logging. Submitted invoices are always emailed to you.`;
+  $('#tNotifyLogged').value = cfg.settings.notifyLogged || 'each'; $('#tNotifySubmit').value = cfg.settings.notifySubmit || 'on'; $('#tNotifyStaff').value = cfg.settings.notifyStaff || 'on';
+  $('#tNotifyNote').textContent = `Emails go to ${cfg.settings.invoiceToEmail || 'the address above'}. Time is grouped, so you get one email about 10 minutes after someone stops logging. Submitted invoices are always emailed to you. Staff are emailed at the address in their row above.`;
   $('#tInvName').value = cfg.settings.invoiceToName || ''; $('#tInvEmail').value = cfg.settings.invoiceToEmail || '';
   $('#tPayStart').value = cfg.settings.payStart || '';
   const hidden = (cfg.archivedUsers || []).filter(u => !people.includes(u));
@@ -905,11 +909,17 @@ $('#pTable').addEventListener('change', async e => {
   if (t.dataset.rate !== undefined) await api('/api/profile', { method: 'POST', body: { name: t.dataset.rate, rate: t.value } });
   if (t.dataset.super !== undefined) await api('/api/profile', { method: 'POST', body: { name: t.dataset.super, super: t.value } });
   if (t.dataset.goal !== undefined) await api('/api/profile', { method: 'POST', body: { name: t.dataset.goal, goal: t.value } });
+  if (t.dataset.email !== undefined) { try { await api('/api/profile', { method: 'POST', body: { name: t.dataset.email, email: t.value } }); } catch {} }
   loadTeam();
 });
 $('#pTable').addEventListener('click', async e => {
   const b = e.target.closest('[data-wk]'); if (!b) return;
-  await api('/api/weeks', { method: 'POST', body: { user: b.dataset.u, start: teamWeek, end: addDays(teamWeek, 7), status: b.dataset.wk } });
+  let note = '';
+  if (b.textContent === 'Send back') { // a submitted week going back for changes
+    note = prompt(`What should ${b.dataset.u} change? This goes in the email to them (optional).`, '');
+    if (note === null) return;
+  }
+  await api('/api/weeks', { method: 'POST', body: { user: b.dataset.u, start: teamWeek, end: addDays(teamWeek, 7), status: b.dataset.wk, note } });
   loadTeam();
 });
 // people: rename / remove / restore / add
@@ -1194,7 +1204,7 @@ $('#tPayStart').onchange = () => { const v = $('#tPayStart').value; if (!v) retu
   if (mon !== v) { $('#tPayStart').value = mon; alert('Pay fortnights start on a Monday, so this was moved to ' + mon + '.'); }
   api('/api/settings', { method: 'POST', body: { payStart: mon } }).then(loadConfig); };
 
-for (const [id, key] of [['#tNotifyLogged', 'notifyLogged'], ['#tNotifySubmit', 'notifySubmit']])
+for (const [id, key] of [['#tNotifyLogged', 'notifyLogged'], ['#tNotifySubmit', 'notifySubmit'], ['#tNotifyStaff', 'notifyStaff']])
   $(id).onchange = () => api('/api/settings', { method: 'POST', body: { [key]: $(id).value } }).then(loadConfig);
 $('#tNotifyTest').onclick = async () => {
   const b = $('#tNotifyTest'); b.disabled = true;
@@ -1223,10 +1233,20 @@ async function boot() {
   $('#helpMgr').hidden = !mgr;
   await load();
   $('#scroll').scrollTop = 7 * 48;
-  const go = location.hash.match(/^#approve=(\d{4})-(\d{2})-(\d{2})$/); // the button in an approval email
-  if (go && mgr) { teamWeek = startOfWeek(new Date(+go[1], go[2] - 1, +go[3]).getTime()); history.replaceState(null, '', location.pathname); showTab('Team'); await loadTeam(); showApprove(); }
-  else if (!localStorage.zHelpSeen) $('#tabHelp').click();
+  if (!(await followLink()) && !localStorage.zHelpSeen) $('#tabHelp').click();
 }
+// Buttons in emails link to #approve=, #week= or #invoice= followed by a Monday's date.
+async function followLink() {
+  const go = location.hash.match(/^#(approve|week|invoice)=(\d{4})-(\d{2})-(\d{2})$/);
+  if (!go || !cfg.role) return false;
+  history.replaceState(null, '', location.pathname);
+  const monday = startOfWeek(new Date(+go[2], go[3] - 1, +go[4]).getTime());
+  if (go[1] === 'approve') { if (cfg.role !== 'manager') return false; teamWeek = monday; showTab('Team'); await loadTeam(); showApprove(); return true; }
+  mode = 'week'; $('#mode').value = 'week'; viewStart = monday; showTab('Me'); await load();
+  if (go[1] === 'invoice') openInvoice().catch(() => {});
+  return true;
+}
+window.addEventListener('hashchange', followLink); // the app was already open when the link was clicked
 $('#loginForm').onsubmit = signIn;
 $('#signOut').onclick = async () => { await fetch('/api/logout', { method: 'POST' }); location.reload(); };
 boot();

@@ -1,7 +1,7 @@
 // ZION Time — Cloudflare Worker API backed by D1.
 // Static files (public/) are served by Workers Assets; this handles /api/*.
 
-import { settingsOf, queued, flush, testEmail, notifyLogged, weekEmail, sendInvoice } from './mail.js';
+import { settingsOf, queued, flush, testEmail, notifyLogged, weekEmail, sendInvoice, staffWeekEmail, fortnightFor } from './mail.js';
 
 const SETTINGS = { currency: 'AUD' };
 const TIME_ZONE = 'Australia/Sydney'; // the manager's time zone, for the 6pm daily summary
@@ -129,7 +129,7 @@ async function api(req, env, url, ctx) {
 
   if (p === '/api/config' && method === 'GET') {
     const [ppl, cats, sets, hid] = await env.DB.batch([
-      env.DB.prepare('SELECT name, rate, super, goal, archived, passcode_hash IS NOT NULL AS has_code FROM people ORDER BY rowid'),
+      env.DB.prepare('SELECT name, rate, super, goal, archived, email, passcode_hash IS NOT NULL AS has_code FROM people ORDER BY rowid'),
       manager ? env.DB.prepare('SELECT name, color, archived, owner FROM categories ORDER BY sort, rowid')
         : env.DB.prepare('SELECT name, color, archived, owner FROM categories WHERE owner IS NULL OR owner = ? ORDER BY sort, rowid').bind(me),
       env.DB.prepare('SELECT key, value FROM settings'),
@@ -139,7 +139,7 @@ async function api(req, env, url, ctx) {
     sets.results.forEach(r => { settings[r.key] = r.value; });
     const profiles = {};
     const people = manager ? ppl.results : ppl.results.filter(r => r.name === me);
-    people.forEach(r => { profiles[r.name] = { goal: r.goal ?? undefined, ...(manager ? { rate: r.rate ?? undefined, super: r.super ?? undefined, hasCode: !!r.has_code } : {}) }; });
+    people.forEach(r => { profiles[r.name] = { goal: r.goal ?? undefined, ...(manager ? { rate: r.rate ?? undefined, super: r.super ?? undefined, hasCode: !!r.has_code, email: r.email || '' } : {}) }; });
     const pick = (rows, archived) => rows.filter(r => !!r.archived === archived);
     return json({
       role, me, profiles, settings,
@@ -286,6 +286,12 @@ async function api(req, env, url, ctx) {
       if (!manager) return fail(403, 'Only a manager can set super.');
       await env.DB.prepare('UPDATE people SET super = ? WHERE name = ?').bind(Math.min(100, Math.max(0, Number(body.super) || 0)), body.name).run();
     }
+    if (body.email !== undefined) {
+      if (!manager) return fail(403, 'Only a manager can change email addresses.');
+      const email = String(body.email).trim().toLowerCase();
+      if (email && !/^[^\s@<>",;]+@[^\s@<>",;]+\.[a-z]{2,}$/.test(email)) return fail(400, 'That email address does not look right.');
+      await env.DB.prepare('UPDATE people SET email = ? WHERE name = ?').bind(email || null, body.name).run();
+    }
     if (body.details !== undefined)
       await env.DB.prepare('UPDATE people SET invoice_details = ? WHERE name = ?').bind(String(body.details).slice(0, 1000), body.name).run();
     if (body.goal !== undefined)
@@ -296,7 +302,7 @@ async function api(req, env, url, ctx) {
   // ----- invoices -----
   if (p === '/api/settings' && method === 'POST') {
     if (!manager) return fail(403, 'Only a manager can change settings.');
-    const allowed = { invoiceToName: 120, invoiceToEmail: 200, payStart: 10, notifyLogged: 5, notifySubmit: 3 };
+    const allowed = { invoiceToName: 120, invoiceToEmail: 200, payStart: 10, notifyLogged: 5, notifySubmit: 3, notifyStaff: 3 };
     if ('notifyLogged' in body && !['each', 'daily', 'off'].includes(body.notifyLogged)) return fail(400, 'Unknown notification choice.');
     if ('payStart' in body && !/^\d{4}-\d{2}-\d{2}$/.test(String(body.payStart))) return fail(400, 'Pick a valid date for the pay fortnight.');
     const stmts = Object.entries(body).filter(([k]) => allowed[k]).map(([k, v]) =>
@@ -374,6 +380,17 @@ async function api(req, env, url, ctx) {
       // This email covers the whole week, so its entries don't need a separate one.
       await env.DB.batch([queued(env, await weekEmail(env, body.user, start, end)), env.DB.prepare('UPDATE entries SET notified = 1 WHERE person = ? AND start_ms >= ? AND start_ms < ?').bind(body.user, start, end)]);
       ctx.waitUntil(flush(env));
+    }
+    // Tell staff when their submitted week is approved or sent back.
+    const decided = manager && cur?.status === 'submitted' && (status === 'approved' || status === 'open');
+    if (decided && (await settingsOf(env)).notifyStaff !== 'off') {
+      const to = (await env.DB.prepare('SELECT email FROM people WHERE name = ?').bind(body.user).first())?.email;
+      if (to) {
+        let ready = false;
+        if (status === 'approved') { const f = await fortnightFor(env, start); ready = !(await loadInvoice(env, body.user, [f.fortStart, f.fortStart + 7 * 864e5])).error; }
+        await queued(env, await staffWeekEmail(env, body.user, start, end, status === 'approved', String(body.note || '').trim().slice(0, 500), ready), to).run();
+        ctx.waitUntil(flush(env));
+      }
     }
     return json({ user: body.user, start, end, status, at: now });
   }

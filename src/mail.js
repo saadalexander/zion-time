@@ -35,23 +35,25 @@ const td = (s, right) => `<td style="padding:8px 10px;border-bottom:1px solid #e
 const table = (heads, rows) => `<table style="width:100%;border-collapse:collapse;font-size:14px;margin:8px 0"><tr>${heads.map(h => th(...h)).join('')}</tr>${rows.map(r => `<tr>${r.join('')}</tr>`).join('')}</table>`;
 
 // ---------- sending ----------
-async function send(env, to, { subject, html, text, attachments }) {
+async function send(env, to, { subject, html, text, attachments, replyTo }) {
   if (!env.EMAIL) throw new Error('Email sending is not set up.');
   if (!to) throw new Error('No email address is set.');
-  return env.EMAIL.send({ from: { email: env.MAIL_FROM, name: 'ZION Time' }, to, subject: subject.replace(/[\r\n]+/g, ' ').slice(0, 200), html, text, ...(attachments ? { attachments } : {}) });
+  return env.EMAIL.send({ from: { email: env.MAIL_FROM, name: 'ZION Time' }, to, subject: subject.replace(/[\r\n]+/g, ' ').slice(0, 200), html, text, ...(attachments ? { attachments } : {}), ...(replyTo ? { replyTo } : {}) });
 }
-export const queued = (env, m) => env.DB.prepare('INSERT INTO outbox (id, subject, html, body, created) VALUES (?, ?, ?, ?, ?)').bind(crypto.randomUUID(), m.subject, m.html, m.text, Date.now());
+// to: a staff member's address, or nothing for the manager
+export const queued = (env, m, to = null) => env.DB.prepare('INSERT INTO outbox (id, subject, html, body, created, to_addr) VALUES (?, ?, ?, ?, ?, ?)').bind(crypto.randomUUID(), m.subject, m.html, m.text, Date.now(), to);
 // Send everything waiting (failed emails are retried for 7 days). Each email is claimed first, so two runs at once don't send it twice.
 export async function flush(env) {
   const now = Date.now(), free = now - 2 * 60e3;
   const { results } = await env.DB.prepare('SELECT * FROM outbox WHERE created > ? AND (claimed_at IS NULL OR claimed_at < ?) ORDER BY created LIMIT 20').bind(now - 7 * D, free).all();
   if (!results.length) return;
-  const to = (await settingsOf(env)).invoiceToEmail;
+  const manager = (await settingsOf(env)).invoiceToEmail;
   for (const m of results) {
     const c = await env.DB.prepare('UPDATE outbox SET claimed_at = ?, tries = tries + 1 WHERE id = ? AND (claimed_at IS NULL OR claimed_at < ?)').bind(now, m.id, free).run();
     if (!c.meta.changes) continue;
     try {
-      await send(env, to, { subject: m.subject, html: m.html, text: m.body });
+      // replies to staff emails go to the manager
+      await send(env, m.to_addr || manager, { subject: m.subject, html: m.html, text: m.body, ...(m.to_addr && manager ? { replyTo: manager } : {}) });
       await env.DB.prepare('DELETE FROM outbox WHERE id = ?').bind(m.id).run();
     } catch (err) { console.error('email failed', err.code || '', err.message); }
   }
@@ -100,6 +102,37 @@ async function loggedEmail(env, people) {
   return { subject: people.length > 1 ? `Time logged today: ${people.length} people` : title, html: layout(esc(title), html + '<p style="color:#686872;font-size:13px">Times are in each person\'s local time.</p>', env), text: text + env.APP_URL };
 }
 
+// ---------- weeks ----------
+// The pay fortnight a week belongs to. Mondays are UTC midnights; *Start values are in the week owner's own time.
+export async function fortnightFor(env, start) {
+  const mon = weekMonday(start), anchor = mondayOf(Date.parse((await settingsOf(env)).payStart || '') || mon);
+  const fort = anchor + Math.floor((mon - anchor) / (14 * D)) * 14 * D, otherMon = fort === mon ? mon + 7 * D : fort;
+  return { mon, fort, otherMon, fortStart: start + fort - mon, oStart: start + otherMon - mon };
+}
+const shortRange = (a, b) => fmt(a, { month: 'short' }) === fmt(b, { month: 'short' }) ? `${fmt(a, { day: 'numeric' })}–${fmt(b, { day: 'numeric', month: 'short' })}` : `${fmt(a, { day: 'numeric', month: 'short' })} – ${fmt(b, { day: 'numeric', month: 'short' })}`;
+const isoDay = l => new Date(l).toISOString().slice(0, 10);
+// To a staff member when the manager approves their week or sends it back.
+export async function staffWeekEmail(env, person, start, end, approved, note, invoiceReady) {
+  const ms = (await env.DB.prepare('SELECT COALESCE(SUM(end_ms - start_ms), 0) AS ms FROM entries WHERE person = ? AND end_ms IS NOT NULL AND start_ms >= ? AND start_ms < ?').bind(person, start, end).first()).ms;
+  const { mon, fort, otherMon } = await fortnightFor(env, start), week = shortRange(mon, mon + 6 * D), fortnight = shortRange(fort, fort + 13 * D), first = person.split(/\s+/)[0];
+  if (!approved) {
+    const why = note ? `<p style="background:#f4f4f2;border-radius:8px;padding:10px 12px;white-space:pre-line">${esc(note)}</p>` : '';
+    return {
+      subject: `Please check your week ${week}`,
+      html: layout(`Your week ${week} was sent back`, `<p>Hi ${esc(first)}, your hours for ${week} (${hm(ms)}) were sent back for a change.</p>${why}<p>Fix them, then click <b>Submit week</b> again.</p>`, env, 'Open this week', `#week=${isoDay(mon)}`),
+      text: `Hi ${first}, your hours for ${week} (${hm(ms)}) were sent back for a change.\n${note ? `\n${note}\n` : ''}\nFix them, then click Submit week again: ${env.APP_URL}/#week=${isoDay(mon)}`,
+    };
+  }
+  const next = invoiceReady
+    ? { p: `Your invoice for the pay fortnight ${fortnight} is ready. Check it and click <b>Submit invoice</b>.`, t: `Your invoice for the pay fortnight ${fortnight} is ready. Check it and click Submit invoice.`, b: 'Submit your invoice', h: `#invoice=${isoDay(fort)}` }
+    : { p: `You can invoice for the pay fortnight ${fortnight} once ${shortRange(otherMon, otherMon + 6 * D)} is submitted and approved too.`, t: `You can invoice for the pay fortnight ${fortnight} once ${shortRange(otherMon, otherMon + 6 * D)} is submitted and approved too.`, b: 'Open ZION Time', h: `#week=${isoDay(mon)}` };
+  return {
+    subject: `Your week ${week} is approved`,
+    html: layout(`Your week ${week} is approved`, `<p>Hi ${esc(first)}, your hours for ${week} (${hm(ms)}) are approved.</p><p>${next.p}</p>`, env, next.b, next.h),
+    text: `Hi ${first}, your hours for ${week} (${hm(ms)}) are approved.\n\n${next.t}\n\n${env.APP_URL}/${next.h}`,
+  };
+}
+
 // ---------- week submitted ----------
 export async function weekEmail(env, person, start, end) {
   const { results } = await env.DB.prepare('SELECT * FROM entries WHERE person = ? AND start_ms >= ? AND start_ms < ? AND end_ms IS NOT NULL').bind(person, start, end).all();
@@ -107,8 +140,7 @@ export async function weekEmail(env, person, start, end) {
   results.forEach(e => { by[e.category || 'No activity'] = (by[e.category || 'No activity'] || 0) + e.end_ms - e.start_ms; });
   const rows = Object.entries(by).sort((a, b) => b[1] - a[1]), period = `${longDate(mon)} – ${longDate(mon + 6 * D)}`;
   // The pay fortnight this week is in, and where its other week is up to.
-  const anchor = mondayOf(Date.parse((await settingsOf(env)).payStart || '') || mon), fort = anchor + Math.floor((mon - anchor) / (14 * D)) * 14 * D;
-  const otherMon = fort === mon ? mon + 7 * D : fort, oStart = start + otherMon - mon;
+  const { fort, otherMon, oStart } = await fortnightFor(env, start);
   const other = await env.DB.prepare('SELECT status FROM weeks WHERE person = ? AND ABS(start_ms - ?) < 129600000').bind(person, oStart).first();
   const oMs = (await env.DB.prepare('SELECT COALESCE(SUM(end_ms - start_ms), 0) AS ms FROM entries WHERE person = ? AND end_ms IS NOT NULL AND start_ms >= ? AND start_ms < ?').bind(person, oStart, oStart + 7 * D).first()).ms;
   const oState = other?.status === 'approved' ? `${hm(oMs)}, approved` : other?.status === 'submitted' ? `${hm(oMs)}, also waiting for your approval` : Date.now() < oStart + 7 * D ? `${hm(oMs)} so far, not submitted yet` : oMs ? `${hm(oMs)}, not submitted` : 'no time logged, nothing to approve';
