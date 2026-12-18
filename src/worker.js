@@ -1,7 +1,7 @@
 // ZION Time — Cloudflare Worker API backed by D1.
 // Static files (public/) are served by Workers Assets; this handles /api/*.
 
-import { settingsOf, queued, flush, testEmail, notifyLogged, weekEmail, sendInvoice, staffWeekEmail, fortnightFor } from './mail.js';
+import { settingsOf, queued, flush, testEmail, notifyLogged, weekEmail, sendInvoice, staffWeekEmail, fortnightFor, invoiceCalc, parseDetails, missingDetails, validAbn } from './mail.js';
 
 const SETTINGS = { currency: 'AUD' };
 const TIME_ZONE = 'Australia/Sydney'; // the manager's time zone, for the 6pm daily summary
@@ -293,7 +293,7 @@ async function api(req, env, url, ctx) {
       await env.DB.prepare('UPDATE people SET email = ? WHERE name = ?').bind(email || null, body.name).run();
     }
     if (body.details !== undefined)
-      await env.DB.prepare('UPDATE people SET invoice_details = ? WHERE name = ?').bind(String(body.details).slice(0, 1000), body.name).run();
+      await env.DB.prepare('UPDATE people SET invoice_details = ? WHERE name = ?').bind(JSON.stringify(parseDetails(typeof body.details === 'string' ? body.details : JSON.stringify(body.details))), body.name).run();
     if (body.goal !== undefined)
       await env.DB.prepare('UPDATE people SET goal = ? WHERE name = ?').bind(Math.min(24, Math.max(0, Number(body.goal) || 0)), body.name).run();
     return json({ ok: true });
@@ -302,7 +302,9 @@ async function api(req, env, url, ctx) {
   // ----- invoices -----
   if (p === '/api/settings' && method === 'POST') {
     if (!manager) return fail(403, 'Only a manager can change settings.');
-    const allowed = { invoiceToName: 120, invoiceToEmail: 200, payStart: 10, notifyLogged: 5, notifySubmit: 3, notifyStaff: 3 };
+    const allowed = { invoiceToName: 120, invoiceToEmail: 200, invoiceToAbn: 20, payDays: 3, payStart: 10, notifyLogged: 5, notifySubmit: 3, notifyStaff: 3 };
+    if (body.invoiceToAbn && !validAbn(body.invoiceToAbn)) return fail(400, "That ABN doesn't look right. It should be 11 digits.");
+    if ('payDays' in body && !(Number(body.payDays) >= 1 && Number(body.payDays) <= 60)) return fail(400, 'Payment terms should be between 1 and 60 days.');
     if ('notifyLogged' in body && !['each', 'daily', 'off'].includes(body.notifyLogged)) return fail(400, 'Unknown notification choice.');
     if ('payStart' in body && !/^\d{4}-\d{2}-\d{2}$/.test(String(body.payStart))) return fail(400, 'Pick a valid date for the pay fortnight.');
     const stmts = Object.entries(body).filter(([k]) => allowed[k]).map(([k, v]) =>
@@ -316,17 +318,25 @@ async function api(req, env, url, ctx) {
     const inv = await loadInvoice(env, user, [Number(arg('start')), Number(arg('start2'))]);
     if (inv.error) return inv.error;
     const sent = await env.DB.prepare('SELECT number, total, sent_at FROM invoices WHERE person = ? AND ABS(start_ms - ?) < 129600000').bind(user, inv.start).first();
-    if (method === 'GET') return json({ ...inv, sentAt: sent?.sent_at || null });
+    // Invoice numbers run in order for each person (INV-SB-001, INV-SB-002…). A resubmitted invoice keeps its number.
+    const initials = user.split(/\s+/).map(w => w[0] || '').join('').toUpperCase();
+    const count = (await env.DB.prepare('SELECT COUNT(*) AS n FROM invoices WHERE person = ?').bind(user).first()).n;
+    inv.nextNumber = sent?.number || `INV-${initials}-${String(count + 1).padStart(3, '0')}`;
+    inv.details = parseDetails(inv.details);
+    if (method === 'GET') return json({ ...inv, sentAt: sent?.sent_at || null, calc: invoiceCalc(inv), staffEmail: (await env.DB.prepare('SELECT email FROM people WHERE name = ?').bind(user).first())?.email || '' });
     // POST submits the invoice: it is emailed to the manager with a PDF.
     if (!inv.rate) return fail(400, 'No hourly rate is set for you yet. Ask your manager to add it, then try again.');
-    if (!inv.details.trim()) return fail(400, 'Add your ABN, address and bank details first.');
+    const missing = missingDetails(inv.details);
+    if (missing.length) return fail(400, `Add ${missing.join(', ')} first.`);
     if (sent && Date.now() - sent.sent_at < 60e3) return fail(429, 'This invoice was sent a moment ago.');
+    inv.details.email ||= (await env.DB.prepare('SELECT email FROM people WHERE name = ?').bind(user).first())?.email || '';
+    inv.details = JSON.stringify(inv.details);
     let sums;
-    try { sums = await sendInvoice(env, inv); }
+    try { sums = await sendInvoice(env, inv, inv.nextNumber); }
     catch (err) { console.error('invoice email failed', err.code || '', err.message); return fail(502, 'The invoice could not be emailed. Please try again, or use Download PDF and send it yourself.'); }
     const at = Date.now();
     await env.DB.prepare(`INSERT INTO invoices (person, start_ms, number, total, sent_at) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT (person, start_ms) DO UPDATE SET number = excluded.number, total = excluded.total, sent_at = excluded.sent_at`).bind(user, inv.start, sums.number, sums.total, at).run();
+      ON CONFLICT (person, start_ms) DO UPDATE SET number = excluded.number, total = excluded.total, sent_at = excluded.sent_at`).bind(user, inv.start, sums.number, sums.fees, at).run();
     return json({ ok: true, sentAt: at, number: sums.number, to: inv.settings.invoiceToEmail });
   }
   if (p === '/api/invoices' && method === 'GET') {

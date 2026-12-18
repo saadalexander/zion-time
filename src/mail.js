@@ -154,54 +154,101 @@ export async function weekEmail(env, person, start, end) {
 }
 
 // ---------- invoices ----------
-// The same numbers as the invoice on screen: hours rounded per day, then wages, then super.
-export function invoiceSums(inv) {
-  const days = [];
-  inv.weeks.forEach(start => {
-    const mon = weekMonday(start);
-    for (let i = 0; i < 7; i++) {
-      const a = start + i * D, list = inv.entries.filter(e => e.start >= a && e.start < a + D);
-      if (list.length) days.push({ date: mon + i * D, hours: r2(list.reduce((s, e) => s + e.end - e.start, 0) / H), acts: [...new Set(list.map(e => e.cat))].join(', ') });
-    }
-  });
-  const hours = r2(days.reduce((s, d) => s + d.hours, 0)), wages = r2(hours * inv.rate), sup = r2(wages * inv.super / 100), mon = weekMonday(inv.start);
-  const initials = inv.user.split(/\s+/).map(w => w[0] || '').join('').toUpperCase();
-  return { days, hours, wages, sup, total: r2(wages + sup), from: mon, to: mon + 13 * D, number: `INV-${new Date(mon).toISOString().slice(0, 10).replace(/-/g, '')}-${initials}` };
+// What an invoice must show (Shrey's agreement clause 4.2, and the ATO's tax invoice rules):
+// both parties' legal names and ABNs, date, a sequential number, the period, each date with its hours and what was done,
+// the rate and total, super shown as paid separately to the fund, and bank details.
+
+// Staff invoice details are saved as JSON. Older plain-text details are kept as a note.
+export function parseDetails(raw) {
+  let d = {};
+  try { d = JSON.parse(raw || '{}') || {}; } catch { d = { notes: String(raw) }; }
+  if (typeof d !== 'object' || Array.isArray(d)) d = {};
+  const f = k => String(d[k] ?? '').trim().slice(0, 300);
+  return { legalName: f('legalName'), abn: f('abn').replace(/\D/g, ''), gst: !!d.gst, address: f('address'), email: f('email'),
+    accountName: f('accountName'), bsb: f('bsb').replace(/\D/g, ''), account: f('account').replace(/\D/g, ''), superFund: f('superFund'), notes: f('notes') };
 }
-function invoicePdf(inv, s, today) {
-  const p = new Pdf(), L = 48, R = 547, cur = inv.settings.currency, grey = [0.408, 0.408, 0.447], dark = [0.082, 0.106, 0.122], white = [1, 1, 1], line = [0.894, 0.894, 0.878];
-  p.text('INVOICE', L, 70, { size: 24, bold: true }); p.text(s.number, L, 88, { color: grey });
-  p.text(`Date: ${longDate(today)}`, R, 62, { right: true }); p.text(`Period: ${longDate(s.from)} - ${longDate(s.to)}`, R, 77, { right: true });
-  p.text('FROM', L, 124, { size: 8, bold: true, color: grey }); p.text('BILL TO', 320, 124, { size: 8, bold: true, color: grey });
-  let y = 139; p.text(inv.user, L, y, { bold: true });
-  wrap(inv.details, 10, 250).forEach(l => { y += 14; p.text(l, L, y); });
-  p.text(inv.settings.invoiceToName || '', 320, 139, { bold: true }); p.text(inv.settings.invoiceToEmail || '', 320, 153);
-  y = Math.max(y, 153) + 26;
-  const head = () => { p.box(L, y, R - L, 22, dark); [['Date', L + 8], ['Work', 130]].forEach(([t, x]) => p.text(t, x, y + 14.5, { size: 9, bold: true, color: white })); [['Hours', 405], ['Rate', 470], ['Amount', R - 8]].forEach(([t, x]) => p.text(t, x, y + 14.5, { size: 9, bold: true, color: white, right: true })); y += 22; };
-  head();
-  for (const d of s.days) {
-    const lines = wrap(d.acts, 9, 225), h = 10 + lines.length * 12;
-    if (y + h > 790) { p.page(); y = 48; head(); }
-    p.text(dayName(d.date), L + 8, y + 14.5, { size: 9 }); lines.forEach((l, i) => p.text(l, 130, y + 14.5 + i * 12, { size: 9, color: grey }));
-    p.text(d.hours.toFixed(2), 405, y + 14.5, { size: 9, right: true }); p.text(money(inv.rate, cur), 470, y + 14.5, { size: 9, right: true }); p.text(money(r2(d.hours * inv.rate), cur), R - 8, y + 14.5, { size: 9, right: true });
+// The ATO's ABN check: take 1 from the first digit, weight the digits, and the sum divides by 89.
+export function validAbn(abn) {
+  const d = String(abn).replace(/\D/g, '');
+  if (d.length !== 11) return false;
+  const w = [10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19];
+  return [...d].reduce((s, c, i) => s + (Number(c) - (i === 0 ? 1 : 0)) * w[i], 0) % 89 === 0;
+}
+export const showAbn = a => String(a).replace(/\D/g, '').replace(/^(\d{2})(\d{3})(\d{3})(\d{3})$/, '$1 $2 $3 $4');
+// What's missing before an invoice can be sent, in plain words.
+export function missingDetails(d) {
+  const out = [];
+  if (!d.legalName) out.push('your full legal name');
+  if (!validAbn(d.abn)) out.push(d.abn ? 'a valid ABN (11 digits)' : 'your ABN');
+  if (!d.accountName) out.push('the bank account name');
+  if (d.bsb.length !== 6) out.push('a 6-digit BSB');
+  if (d.account.length < 5 || d.account.length > 10) out.push('the bank account number');
+  return out;
+}
+// Everything shown on the invoice, worked out once so the screen, the PDF and the email always agree.
+// Dates and times are in the staff member's own time zone.
+export function invoiceCalc(inv, { number, issued = Date.now() } = {}) {
+  const off = weekMonday(inv.start) - inv.start, rate = inv.rate || 0, payDays = Math.max(1, Number(inv.settings.payDays) || 7);
+  const lines = inv.entries.filter(e => e.end - e.start >= 60e3).sort((a, b) => a.start - b.start).map(e => {
+    const hours = r2((e.end - e.start) / H);
+    return { day: dayName(e.start + off), date: isoDay(e.start + off), time: `${clock(e.start + off)} – ${clock(e.end + off)}`, desc: e.desc.trim(), cat: e.cat || '', hours, amount: r2(hours * rate) };
+  });
+  const hours = r2(lines.reduce((s, l) => s + l.hours, 0)), fees = r2(lines.reduce((s, l) => s + l.amount, 0)), mon = weekMonday(inv.start);
+  return { lines, hours, rate, fees, sup: r2(fees * (inv.super || 0) / 100), superPct: inv.super || 0, from: mon, to: mon + 13 * D,
+    number: number || inv.nextNumber, issued: issued + off, due: issued + off + payDays * D, payDays };
+}
+function invoicePdf(inv, c, d) {
+  const p = new Pdf(), L = 48, R = 547, cur = inv.settings.currency, grey = [0.408, 0.408, 0.447], dark = [0.082, 0.106, 0.122], white = [1, 1, 1], line = [0.894, 0.894, 0.878], soft = [0.957, 0.957, 0.949];
+  const to = inv.settings;
+  p.text(d.gst ? 'TAX INVOICE' : 'INVOICE', L, 70, { size: 24, bold: true }); p.text(c.number, L, 88, { color: grey });
+  [['Invoice date', longDate(c.issued)], ['Due date', longDate(c.due)], ['Period', `${longDate(c.from)} - ${longDate(c.to)}`]].forEach(([k, v], i) => { p.text(`${k}: `, 300, 62 + i * 15, { size: 9, color: grey }); p.text(v, R, 62 + i * 15, { size: 9, right: true }); });
+  p.text('FROM', L, 128, { size: 8, bold: true, color: grey }); p.text('BILL TO', 320, 128, { size: 8, bold: true, color: grey });
+  const block = (x, rows) => { let y = 143; rows.filter(Boolean).forEach(([t, bold], i) => wrap(t, 10, 220).forEach(l => { p.text(l, x, y, { bold: bold && i === 0 }); y += 14; })); return y; };
+  let y = Math.max(block(L, [[d.legalName || inv.user, 1], [`ABN ${showAbn(d.abn)}`], d.address && [d.address], d.email && [d.email]]),
+    block(320, [[to.invoiceToName || '', 1], to.invoiceToAbn && [`ABN ${showAbn(to.invoiceToAbn)}`], to.invoiceToEmail && [to.invoiceToEmail]])) + 14;
+  const head = () => { p.box(L, y, R - L, 22, dark); p.text('Date', L + 8, y + 14.5, { size: 9, bold: true, color: white }); p.text('Work done', 128, y + 14.5, { size: 9, bold: true, color: white }); p.text('Hours', 470, y + 14.5, { size: 9, bold: true, color: white, right: true }); p.text('Amount', R - 8, y + 14.5, { size: 9, bold: true, color: white, right: true }); y += 22; };
+  head(); let lastDay = '';
+  for (const l of c.lines) {
+    const what = wrap(l.desc || l.cat, 9.5, 300), sub = wrap(`${l.desc ? l.cat + '  ·  ' : ''}${l.time}`, 8, 300), h = 12 + what.length * 12 + sub.length * 10;
+    if (y + h > 790) { p.page(); y = 48; head(); lastDay = ''; }
+    if (l.day !== lastDay) p.text(l.day, L + 8, y + 15, { size: 9 });
+    lastDay = l.day;
+    what.forEach((t, i) => p.text(t, 128, y + 15 + i * 12, { size: 9.5 }));
+    sub.forEach((t, i) => p.text(t, 128, y + 15 + what.length * 12 + i * 10, { size: 8, color: grey }));
+    p.text(l.hours.toFixed(2), 470, y + 15, { size: 9, right: true }); p.text(money(l.amount, cur), R - 8, y + 15, { size: 9, right: true });
     y += h; p.box(L, y, R - L, 0.7, line);
   }
-  if (y + 100 > 800) { p.page(); y = 40; }
+  if (y + 220 > 800) { p.page(); y = 40; }
   y += 24;
-  for (const [a, b, big] of [['Total hours', s.hours.toFixed(2)], [`Wages (${s.hours.toFixed(2)} h x ${money(inv.rate, cur)})`, money(s.wages, cur)], [`Superannuation (${inv.super}%)`, money(s.sup, cur)], [`Total (${cur || 'AUD'})`, money(s.total, cur), true]]) {
-    if (big) { p.box(320, y - 9, R - 320, 1.2, dark); y += 8; }
-    p.text(a, 320, y, { size: big ? 12 : 10, bold: !!big }); p.text(b, R - 8, y, { size: big ? 12 : 10, bold: !!big, right: true }); y += 18;
+  for (const [a, b, big] of [['Total hours', c.hours.toFixed(2)], ['Rate per hour', money(c.rate, cur)], [`Total payable (${cur || 'AUD'})`, money(c.fees, cur), true]]) {
+    if (big) { p.box(300, y - 9, R - 300, 1.2, dark); y += 8; }
+    p.text(a, 300, y, { size: big ? 12 : 10, bold: !!big }); p.text(b, R - 8, y, { size: big ? 12 : 10, bold: !!big, right: true }); y += 18;
   }
+  p.text(d.gst ? `Total includes GST of ${money(r2(c.fees / 11), cur)}.` : `No GST has been charged. ${d.legalName || inv.user} is not registered for GST.`, 300, y, { size: 8.5, color: grey }); y += 26;
+  p.box(L, y, R - L, 58, soft);
+  p.text(`Superannuation (${c.superPct}%): ${money(c.sup, cur)}`, L + 12, y + 18, { size: 10, bold: true });
+  wrap(`Paid separately by ${to.invoiceToName || 'the business'} directly to ${d.legalName || inv.user}'s super fund. It is not part of the total payable on this invoice.${d.superFund ? ` Fund: ${d.superFund}.` : ''}`, 9, R - L - 24).forEach((t, i) => p.text(t, L + 12, y + 33 + i * 11, { size: 9, color: grey }));
+  y += 78;
+  p.text('PAYMENT', L, y, { size: 8, bold: true, color: grey }); y += 15;
+  [`Please pay by ${longDate(c.due)} (${c.payDays} days) to:`, `Account name: ${d.accountName}`, `BSB: ${d.bsb.replace(/^(\d{3})(\d{3})$/, '$1-$2')}    Account: ${d.account}`, `Reference: ${c.number}`].forEach(t => { p.text(t, L, y); y += 14; });
   return p.bytes();
 }
-export async function sendInvoice(env, inv) {
-  const s = invoiceSums(inv), cur = inv.settings.currency, today = Date.now() + weekMonday(inv.start) - inv.start, period = `${longDate(s.from)} – ${longDate(s.to)}`;
-  const sums = [['Total hours', s.hours.toFixed(2)], ['Wages', money(s.wages, cur)], [`Superannuation (${inv.super}%)`, money(s.sup, cur)], ['<b>Total</b>', `<b>${money(s.total, cur)}</b>`]];
-  await send(env, inv.settings.invoiceToEmail, {
-    subject: `Invoice ${s.number} from ${inv.user}: ${money(s.total, cur)}`,
-    html: layout(`${esc(inv.user)} submitted an invoice`, `<p><b>${s.number}</b><br>${period}<br>The PDF is attached.</p>${table([['Date'], ['Work'], ['Hours', 1]], s.days.map(d => [td(dayName(d.date)), td(esc(d.acts)), td(d.hours.toFixed(2), 1)]))}${table([['Summary'], ['', 1]], sums.map(([a, b]) => [td(a), td(b, 1)]))}<p style="white-space:pre-line"><b>Payment details</b>\n${esc(inv.details)}</p>`, env),
-    text: `Invoice ${s.number} from ${inv.user}\n${period}\n\n${s.days.map(d => `${dayName(d.date)}: ${d.hours.toFixed(2)} h, ${d.acts}`).join('\n')}\n\nTotal hours: ${s.hours.toFixed(2)}\nWages: ${money(s.wages, cur)}\nSuperannuation (${inv.super}%): ${money(s.sup, cur)}\nTotal: ${money(s.total, cur)}\n\nPayment details\n${inv.details}\n\nThe PDF is attached.`,
-    attachments: [{ filename: `${s.number}.pdf`, type: 'application/pdf', disposition: 'attachment', content: invoicePdf(inv, s, today) }],
+export async function sendInvoice(env, inv, number) {
+  const d = parseDetails(inv.details), c = invoiceCalc(inv, { number }), cur = inv.settings.currency, to = inv.settings, period = `${longDate(c.from)} – ${longDate(c.to)}`;
+  let lastDay = '';
+  const rows = c.lines.map(l => { const day = l.day !== lastDay ? l.day : ''; lastDay = l.day; return [td(day), td(`<b>${esc(l.desc || l.cat)}</b><br><span style="color:#686872;font-size:13px">${l.desc ? esc(l.cat) + ' · ' : ''}${l.time}</span>`), td(l.hours.toFixed(2), 1), td(money(l.amount, cur), 1)]; });
+  const gstLine = d.gst ? `Total includes GST of ${money(r2(c.fees / 11), cur)}.` : `No GST charged. ${d.legalName} is not registered for GST.`;
+  await send(env, to.invoiceToEmail, {
+    subject: `${d.gst ? 'Tax invoice' : 'Invoice'} ${c.number} from ${d.legalName}: ${money(c.fees, cur)}`,
+    replyTo: d.email || undefined,
+    html: layout(`${esc(inv.user)} submitted an invoice`, `<p><b>${c.number}</b> · ${period}<br>Due ${longDate(c.due)}. The PDF is attached.</p>
+${table([['Date'], ['Work done'], ['Hours', 1], ['Amount', 1]], rows)}
+${table([['Summary'], ['', 1]], [[td('Total hours'), td(c.hours.toFixed(2), 1)], [td('Rate per hour'), td(money(c.rate, cur), 1)], [td('<b>Total payable</b>'), td(`<b>${money(c.fees, cur)}</b>`, 1)]])}
+<p style="color:#686872;font-size:13px;margin:4px 0 14px">${esc(gstLine)}</p>
+<p style="background:#f4f4f2;border-radius:8px;padding:10px 12px"><b>Superannuation (${c.superPct}%): ${money(c.sup, cur)}</b><br>Pay this to ${esc(d.legalName)}'s super fund within 7 business days of paying the invoice (Payday Super). It is not part of the amount above.${d.superFund ? `<br>Fund: ${esc(d.superFund)}` : '<br>No super fund details on file yet.'}</p>
+<p><b>Pay to</b><br>${esc(d.legalName)}, ABN ${showAbn(d.abn)}<br>Account name: ${esc(d.accountName)}<br>BSB ${d.bsb.replace(/^(\d{3})(\d{3})$/, '$1-$2')} · Account ${esc(d.account)}<br>Reference: ${c.number}</p>`, env),
+    text: `${d.gst ? 'Tax invoice' : 'Invoice'} ${c.number} from ${d.legalName} (ABN ${showAbn(d.abn)})\n${period}, due ${longDate(c.due)}\n\n${c.lines.map(l => `${l.day} ${l.time}: ${l.desc || l.cat}${l.desc ? ` (${l.cat})` : ''}, ${l.hours.toFixed(2)} h, ${money(l.amount, cur)}`).join('\n')}\n\nTotal hours: ${c.hours.toFixed(2)}\nTotal payable: ${money(c.fees, cur)}\n${gstLine}\n\nSuperannuation (${c.superPct}%): ${money(c.sup, cur)}, paid separately to ${d.legalName}'s super fund${d.superFund ? ` (${d.superFund})` : ''}.\n\nPay to: ${d.accountName}, BSB ${d.bsb.replace(/^(\d{3})(\d{3})$/, '$1-$2')}, account ${d.account}, reference ${c.number}\n\nThe PDF is attached.`,
+    attachments: [{ filename: `${c.number}.pdf`, type: 'application/pdf', disposition: 'attachment', content: invoicePdf(inv, c, d) }],
   });
-  return s;
+  return c;
 }

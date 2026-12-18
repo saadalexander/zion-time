@@ -117,7 +117,14 @@
   #invoiceBack { align-items:flex-start; overflow:auto; padding:30px 0; }
   .inv-wrap { width:760px; max-width:95vw; }
   .inv-tools { background:#fff; border-radius:12px; padding:14px 16px; margin-bottom:12px; display:flex; flex-wrap:wrap; gap:8px; align-items:center; box-shadow:0 10px 30px rgba(0,0,0,.15); }
-  .inv-tools textarea { width:100%; min-height:64px; border:1px solid var(--line); border-radius:8px; padding:8px; font:inherit; }
+  .inv-form { width:100%; display:grid; grid-template-columns:repeat(3, minmax(0,1fr)); gap:8px 12px; }
+  .inv-form label { font-size:12px; color:var(--mut); display:flex; flex-direction:column; gap:3px; } .inv-form label.wide { grid-column:span 3; }
+  .inv-form input:not([type=checkbox]) { border:1px solid var(--line); border-radius:8px; padding:6px 8px; font:inherit; color:var(--tx); }
+  .inv-form label.chk { flex-direction:row; align-items:center; gap:8px; color:var(--tx); font-size:13px; }
+  .invoice .lines td { vertical-align:top; } .invoice .lines td:nth-child(2) b { color:var(--tx); font-weight:500; } .invoice .lines small { display:block; font-size:12px; }
+  .inv-note { font-size:12px; color:var(--mut); margin:6px 0 0; text-align:right; }
+  .inv-box { background:var(--bg); border-radius:10px; padding:12px 14px; margin-top:18px; font-size:13px; line-height:1.5; }
+  .inv-pay { margin-top:16px; font-size:13px; line-height:1.6; } .inv-pay b:first-child { display:block; font-size:11px; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); }
   .invoice { background:#fff; border-radius:12px; padding:40px 44px; box-shadow:0 10px 30px rgba(0,0,0,.15); }
   .invoice h1 { margin:0; font-size:28px; letter-spacing:.04em; } .invoice .muted { color:var(--mut); }
   .inv-head { display:flex; justify-content:space-between; gap:20px; margin-bottom:26px; }
@@ -155,7 +162,7 @@
     .invoice { padding:22px 16px; }
     .inv-parties, .inv-head { flex-direction:column; gap:12px; }
     .inv-head div[style] { text-align:left !important; }
-    .inv-sum { width:100%; }
+    .inv-sum { width:100%; } .inv-form { grid-template-columns:1fr; } .inv-form label.wide { grid-column:auto; }
   }
   @media print {
     body > *:not(#invoiceBack) { display:none !important; }
@@ -271,8 +278,10 @@
   </div>
   <div class="sheetbar">
     <span class="hint">Staff invoices are sent to</span>
-    <input id="tInvName" type="text" placeholder="Business name" style="width:200px">
+    <input id="tInvName" type="text" placeholder="Legal business name" style="width:220px" title="Your legal business name, as it should appear on invoices">
+    <input id="tInvAbn" type="text" placeholder="ABN" style="width:140px" inputmode="numeric">
     <input id="tInvEmail" type="text" placeholder="Email" style="width:240px">
+    <span class="hint">paid within</span><input id="tPayDays" type="number" min="1" max="60" style="width:64px"><span class="hint">days</span>
     <span class="hint" style="margin-left:12px">Pay fortnights start on</span>
     <input id="tPayStart" type="date" title="Any Monday that starts a pay fortnight">
   </div>
@@ -307,9 +316,19 @@
       <button id="invPdf">⬇ Download PDF</button>
       <div class="grow"></div>
       <button id="invClose">Close</button>
-      <label class="hint" style="width:100%;margin-top:6px">Your details on the invoice (name, ABN, address, bank BSB &amp; account) — saved for next time</label>
-      <textarea id="invDetails" placeholder="ABN 12 345 678 901&#10;123 Example St, Suburb NSW 2000&#10;BSB 000-000  Account 12345678"></textarea>
-      <div class="steps" style="width:100%" id="invSteps"><span><b>1</b> Add your details above (once)</span><span><b>2</b> Check the hours and total below</span><span><b>3</b> Submit invoice: it's emailed with the PDF attached</span></div>
+      <div class="inv-form" id="invForm">
+        <p class="hint" style="grid-column:1/-1;margin:4px 0 0">Your details for the invoice (saved for next time). Fields marked * are required.</p>
+        <label>Full legal name *<input data-d="legalName" autocomplete="name"></label>
+        <label>ABN *<input data-d="abn" inputmode="numeric" placeholder="11 digits"></label>
+        <label class="wide">Address<input data-d="address" autocomplete="street-address" placeholder="Street, suburb, state, postcode"></label>
+        <label>Bank account name *<input data-d="accountName"></label>
+        <label>BSB *<input data-d="bsb" inputmode="numeric" placeholder="000-000"></label>
+        <label>Account number *<input data-d="account" inputmode="numeric"></label>
+        <label class="wide">Super fund (name, USI, member number)<input data-d="superFund" placeholder="So your super can be paid to your fund"></label>
+        <label class="chk wide"><input type="checkbox" data-d="gst"> I'm registered for GST (this makes it a tax invoice)</label>
+        <p id="invMissing" class="hint" style="grid-column:1/-1;margin:0;color:var(--ac)"></p>
+      </div>
+      <div class="steps" style="width:100%" id="invSteps"><span><b>1</b> Fill in your details above (once)</span><span><b>2</b> Check the hours and total below</span><span><b>3</b> Submit invoice: it's emailed with the PDF attached</span></div>
       <p class="lockbar approved" id="invStatus" style="width:100%;margin:0;border-radius:8px" hidden></p>
     </div>
     <div class="invoice" id="invoice"></div>
@@ -383,8 +402,8 @@
     <p>You invoice once a fortnight. Each invoice covers both weeks of the pay fortnight, and it's ready once both weeks are approved (a week with no time doesn't need submitting).</p>
     <ol>
       <li>Open either approved week of the fortnight and click the red <b>Invoice</b> button.</li>
-      <li>Add your name, ABN, address and bank details in the box (first time only; they're saved).</li>
-      <li>Check the hours and total, then click the red <b>✉ Submit invoice</b> button. It's emailed to your manager straight away with the PDF attached, so there's nothing else to send.</li>
+      <li>Fill in your legal name, ABN, bank details and super fund (first time only; they're saved). Tick the GST box only if you're registered for GST.</li>
+      <li>Check each task, the hours and the total. Your task descriptions appear on the invoice, so write them clearly. Then click the red <b>✉ Submit invoice</b> button. It's emailed to your manager straight away with the PDF attached, so there's nothing else to send.</li>
       <li>Want your own copy? Click <b>⬇ Download PDF</b> and choose <b>Save as PDF</b>.</li>
     </ol>
 
@@ -395,7 +414,7 @@
         <li><b>Approvals</b>: click <b>Approve</b> on submitted weeks (or <b>Send back</b>). <b>Reopen</b> unlocks an approved week.</li>
         <li>Set each person's <b>hourly rate</b>, <b>super %</b> and <b>daily goal</b>. Add people, rename them (✎) or remove them (✕). History is kept.</li>
         <li><b>Login code</b>: click <b>Make code</b> to create someone's personal passcode, then send it to them. It's shown once. <b>New code</b> replaces it and signs them out (use it if a code is lost or shared). As manager, <b>Tracking as</b> lets you view anyone's time.</li>
-        <li><b>Staff invoices are sent to</b>: the name and email that invoices are addressed to. <b>Pay fortnights start on</b> sets which Monday each two-week invoice period starts on.</li>
+        <li><b>Staff invoices are sent to</b>: your legal business name, ABN and email, which appear on every invoice, and how many days you have to pay. <b>Pay fortnights start on</b> sets which Monday each two-week invoice period starts on.</li>
         <li><b>Email</b> (in each person's row): their address. When you approve a week they're emailed, and told when their invoice is ready. When you click <b>Send back</b> you can add a note saying what to change.</li>
         <li><b>Email notifications</b>: choose whether you're emailed as staff log time, once a day, or not at all, and when they submit a week. Submitted invoices are always emailed to you with the PDF.</li>
         <li><b>Activities</b>: add, recolour, rename or remove activities. The <b>For</b> column sets whether one is for <b>Everyone</b> or just one person. Staff manage their own under <b>✎ My activities</b>.</li>
@@ -865,7 +884,7 @@ async function loadTeam() {
   $('#tPending').innerHTML = '<b>Waiting for your approval:</b> ' + waiting.map(w => { const ws = startOfWeek(w.start + 36 * H); return `${esc(w.user)}, ${df.format(ws)} – ${df.format(addDays(ws, 6))} <button class="link" data-goweek="${ws}" data-u="${esc(w.user)}">${sameWeek(w.start, from) ? 'Approve ↓' : 'Open'}</button>`; }).join(' · ') + ' · <button class="link" data-mailpending>Email me these</button>';
   $('#tNotifyLogged').value = cfg.settings.notifyLogged || 'each'; $('#tNotifySubmit').value = cfg.settings.notifySubmit || 'on'; $('#tNotifyStaff').value = cfg.settings.notifyStaff || 'on';
   $('#tNotifyNote').textContent = `Emails go to ${cfg.settings.invoiceToEmail || 'the address above'}. Time is grouped, so you get one email about 10 minutes after someone stops logging. Submitted invoices are always emailed to you. Staff are emailed at the address in their row above.`;
-  $('#tInvName').value = cfg.settings.invoiceToName || ''; $('#tInvEmail').value = cfg.settings.invoiceToEmail || '';
+  $('#tInvName').value = cfg.settings.invoiceToName || ''; $('#tInvEmail').value = cfg.settings.invoiceToEmail || ''; $('#tInvAbn').value = showAbn(cfg.settings.invoiceToAbn || ''); $('#tPayDays').value = cfg.settings.payDays || 7;
   $('#tPayStart').value = cfg.settings.payStart || '';
   const hidden = (cfg.archivedUsers || []).filter(u => !people.includes(u));
   $('#tArchived').innerHTML = hidden.length ? 'Removed: ' + hidden.map(u => `${esc(u)} <button class="link" data-act="restore" data-u="${esc(u)}">Restore</button>`).join(' · ') : '';
@@ -1134,45 +1153,57 @@ function fortnightOf(t) {
 async function openInvoice() {
   const fs = fortnightOf(viewStart);
   inv = await api(`/api/invoice?user=${encodeURIComponent(user)}&start=${fs}&start2=${addDays(fs, 7)}`);
-  $('#invDetails').value = inv.details;
+  const d = inv.details || {};
+  if (!d.legalName) d.legalName = inv.user;
+  document.querySelectorAll('#invForm [data-d]').forEach(i => { if (i.type === 'checkbox') i.checked = !!d[i.dataset.d]; else i.value = d[i.dataset.d] || ''; });
   renderInvoice(); showSent();
   $('#invoiceBack').classList.add('on');
 }
-function invoiceData() {
-  const days = [];
-  for (let i = 0; i < 14; i++) {
-    const d0 = addDays(inv.start, i), d1 = addDays(d0, 1);
-    const list = inv.entries.filter(e => e.start >= d0 && e.start < d1);
-    if (!list.length) continue;
-    const ms = list.reduce((s, e) => s + e.end - e.start, 0);
-    days.push({ date: d0, hours: Math.round(ms / H * 100) / 100, acts: [...new Set(list.map(e => e.cat))].join(', ') });
-  }
-  const hours = Math.round(days.reduce((s, d) => s + d.hours, 0) * 100) / 100;
-  const wages = Math.round(hours * inv.rate * 100) / 100, sup = Math.round(wages * inv.super) / 100;
-  const initials = inv.user.split(/\s+/).map(w => w[0] || '').join('').toUpperCase();
-  return { days, hours, wages, sup, total: wages + sup, number: `INV-${dateStr(inv.start).replace(/-/g, '')}-${initials}` };
+// The details typed into the form (the server checks them again when the invoice is submitted).
+function formDetails() {
+  const d = {};
+  document.querySelectorAll('#invForm [data-d]').forEach(i => { d[i.dataset.d] = i.type === 'checkbox' ? i.checked : i.value.trim(); });
+  return d;
 }
-const longDate = t => new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'long', year: 'numeric' }).format(t);
-const dayName = t => new Intl.DateTimeFormat(undefined, { weekday: 'short', day: 'numeric', month: 'short' }).format(t);
+function validAbn(abn) {
+  const d = String(abn).replace(/\D/g, ''), w = [10, 1, 3, 5, 7, 9, 11, 13, 15, 17, 19];
+  return d.length === 11 && [...d].reduce((s, c, i) => s + (+c - (i ? 0 : 1)) * w[i], 0) % 89 === 0;
+}
+const showAbn = a => String(a || '').replace(/\D/g, '').replace(/^(\d{2})(\d{3})(\d{3})(\d{3})$/, '$1 $2 $3 $4');
+function missing(d) {
+  const digits = v => String(v || '').replace(/\D/g, ''), out = [];
+  if (!d.legalName) out.push('your full legal name');
+  if (!validAbn(d.abn)) out.push(digits(d.abn) ? 'a valid ABN (11 digits)' : 'your ABN');
+  if (!d.accountName) out.push('the bank account name');
+  if (digits(d.bsb).length !== 6) out.push('a 6-digit BSB');
+  if (digits(d.account).length < 5 || digits(d.account).length > 10) out.push('the bank account number');
+  return out;
+}
+const longDate = t => new Intl.DateTimeFormat('en-AU', { timeZone: 'UTC', day: 'numeric', month: 'long', year: 'numeric' }).format(t);
 function renderInvoice() {
-  const d = invoiceData(), to = inv.settings;
+  const c = inv.calc, d = formDetails(), to = inv.settings, cur = to.currency, gst = d.gst, nm = d.legalName || inv.user;
+  const bsb = String(d.bsb || '').replace(/\D/g, '').replace(/^(\d{3})(\d{3})$/, '$1-$2'), miss = missing(d);
+  $('#invMissing').textContent = cfg.role === 'manager' || !miss.length ? '' : `Still needed: ${miss.join(', ')}.`;
+  let last = '';
   $('#invoice').innerHTML = `
-    <div class="inv-head"><div><h1>INVOICE</h1><div class="muted">${esc(d.number)}</div></div>
-      <div style="text-align:right"><div><b>Date:</b> ${longDate(Date.now())}</div><div><b>Period:</b> ${longDate(inv.start)} – ${longDate(addDays(inv.start, 13))}</div><div class="muted">Hours approved ${longDate(inv.approvedAt)}</div></div></div>
+    <div class="inv-head"><div><h1>${gst ? 'TAX INVOICE' : 'INVOICE'}</h1><div class="muted">${esc(c.number)}${inv.sentAt ? '' : ' (draft)'}</div></div>
+      <div style="text-align:right"><div><b>Invoice date:</b> ${longDate(c.issued)}</div><div><b>Due date:</b> ${longDate(c.due)}</div><div><b>Period:</b> ${longDate(c.from)} – ${longDate(c.to)}</div></div></div>
     <div class="inv-parties">
-      <div><b>From</b>${esc(inv.user)}${$('#invDetails').value.trim() ? '\n' + esc($('#invDetails').value.trim()) : ''}</div>
-      <div><b>Bill to</b>${esc(to.invoiceToName || '')}${to.invoiceToEmail ? '\n' + esc(to.invoiceToEmail) : ''}</div>
+      <div><b>From</b>${esc(nm)}\nABN ${validAbn(d.abn) ? showAbn(d.abn) : '<span style="color:var(--ac)">not added yet</span>'}${d.address ? '\n' + esc(d.address) : ''}${inv.staffEmail ? '\n' + esc(inv.staffEmail) : ''}</div>
+      <div><b>Bill to</b>${esc(to.invoiceToName || '')}${to.invoiceToAbn ? '\nABN ' + showAbn(to.invoiceToAbn) : ''}${to.invoiceToEmail ? '\n' + esc(to.invoiceToEmail) : ''}</div>
     </div>
-    <table><tr><th>Date</th><th style="text-align:left">Work</th><th>Hours</th><th>Rate</th><th>Amount</th></tr>
-      ${d.days.map(x => `<tr><td>${dayName(x.date)}</td><td>${esc(x.acts)}</td><td>${x.hours.toFixed(2)}</td><td>${money(inv.rate)}</td><td>${money(x.hours * inv.rate)}</td></tr>`).join('') || '<tr><td colspan="5" class="hint">No time in this fortnight.</td></tr>'}
+    <table class="lines"><tr><th>Date</th><th style="text-align:left">Work done</th><th>Hours</th><th>Amount</th></tr>
+      ${c.lines.map(l => { const day = l.day !== last ? l.day : ''; last = l.day; return `<tr><td>${esc(day)}</td><td><b>${esc(l.desc || l.cat)}</b><small>${l.desc ? esc(l.cat) + ' · ' : ''}${esc(l.time)}</small></td><td>${l.hours.toFixed(2)}</td><td>${money(l.amount)}</td></tr>`; }).join('') || '<tr><td colspan="4" class="hint">No time in this fortnight.</td></tr>'}
     </table>
     <div class="inv-sum">
-      <div><span>Total hours</span><span>${d.hours.toFixed(2)}</span></div>
-      <div><span>Wages (${d.hours.toFixed(2)} h × ${money(inv.rate)})</span><span>${money(d.wages)}</span></div>
-      <div><span>Superannuation (${inv.super}%)</span><span>${money(d.sup)}</span></div>
-      <div class="grand"><span>Total</span><span>${money(d.total)}</span></div>
+      <div><span>Total hours</span><span>${c.hours.toFixed(2)}</span></div>
+      <div><span>Rate per hour</span><span>${money(c.rate)}</span></div>
+      <div class="grand"><span>Total payable</span><span>${money(c.fees)}</span></div>
     </div>
-    ${inv.rate ? '' : '<p style="color:var(--ac)">No hourly rate is set for you yet — ask your manager to add it, then reopen this invoice.</p>'}`;
+    <p class="inv-note">${gst ? `Total includes GST of ${money(Math.round(c.fees / 11 * 100) / 100)}.` : `No GST has been charged. ${esc(nm)} is not registered for GST.`}</p>
+    <div class="inv-box"><b>Superannuation (${c.superPct}%): ${money(c.sup)}</b><br>Paid separately by ${esc(to.invoiceToName || 'the business')} directly to ${esc(nm)}'s super fund. It is not part of the total payable on this invoice.${d.superFund ? `<br>Fund: ${esc(d.superFund)}` : ''}</div>
+    <div class="inv-pay"><b>Payment</b>Please pay by ${longDate(c.due)} (${c.payDays} days) to:<br>Account name: ${esc(d.accountName || '—')}<br>BSB: ${esc(bsb || '—')} · Account: ${esc(d.account || '—')}<br>Reference: ${esc(c.number)}</div>
+    ${inv.rate ? '' : '<p style="color:var(--ac)">No hourly rate is set for you yet. Ask your manager to add it, then reopen this invoice.</p>'}`;
 }
 function showSent() {
   const mgr = cfg.role === 'manager';
@@ -1181,25 +1212,26 @@ function showSent() {
   $('#invStatus').hidden = !inv.sentAt;
   if (inv.sentAt) $('#invStatus').textContent = `Invoice submitted ${new Date(inv.sentAt).toLocaleString(undefined, { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })} ✓`;
 }
+const saveDetails = () => api('/api/profile', { method: 'POST', body: { name: inv.user, details: formDetails() } });
 async function submitInvoice() {
-  const details = $('#invDetails').value.trim(), btn = $('#invSend');
-  if (!details) { alert('Add your ABN, address and bank details first, so your invoice can be paid.'); return $('#invDetails').focus(); }
+  const d = formDetails(), btn = $('#invSend'), miss = missing(d);
+  if (miss.length) { renderInvoice(); alert(`Before you submit, add ${miss.join(', ')}.`); return $('#invForm input').focus(); }
   if (inv.sentAt && !confirm('You have already submitted this invoice. Send it again?')) return;
   btn.disabled = true; btn.textContent = 'Sending…';
   try {
-    await api('/api/profile', { method: 'POST', body: { name: inv.user, details } });
+    await saveDetails();
     const r = await api('/api/invoice', { method: 'POST', body: { user: inv.user, start: inv.start, start2: inv.weeks[1] } });
-    if (inv) inv.sentAt = r.sentAt;
+    if (inv) { inv.sentAt = r.sentAt; inv.calc.number = r.number; renderInvoice(); }
   } catch {} finally { btn.disabled = false; if (inv) showSent(); }
 }
 $('#invoiceBtn').onclick = openInvoice;
 $('#invClose').onclick = () => { $('#invoiceBack').classList.remove('on'); inv = null; };
-$('#invPdf').onclick = () => { const t = document.title; document.title = invoiceData().number; window.print(); document.title = t; };
+$('#invPdf').onclick = () => { const t = document.title; document.title = inv.calc.number; window.print(); document.title = t; };
 $('#invSend').onclick = submitInvoice;
-$('#invDetails').oninput = () => inv && renderInvoice();
-$('#invDetails').onchange = () => api('/api/profile', { method: 'POST', body: { name: inv.user, details: $('#invDetails').value } });
-const saveInvTo = () => api('/api/settings', { method: 'POST', body: { invoiceToName: $('#tInvName').value, invoiceToEmail: $('#tInvEmail').value } }).then(loadConfig);
-$('#tInvName').onchange = saveInvTo; $('#tInvEmail').onchange = saveInvTo;
+$('#invForm').addEventListener('input', () => inv && renderInvoice());
+$('#invForm').addEventListener('change', () => { if (inv && cfg.role !== 'manager') saveDetails().catch(() => {}); });
+const saveInvTo = () => api('/api/settings', { method: 'POST', body: { invoiceToName: $('#tInvName').value, invoiceToAbn: $('#tInvAbn').value, invoiceToEmail: $('#tInvEmail').value, payDays: $('#tPayDays').value } }).then(loadConfig).catch(() => loadTeam());
+for (const id of ['#tInvName', '#tInvAbn', '#tInvEmail', '#tPayDays']) $(id).onchange = saveInvTo;
 $('#tPayStart').onchange = () => { const v = $('#tPayStart').value; if (!v) return; const d = new Date(v + 'T00:00'); const mon = dateStr(startOfWeek(d.getTime()));
   if (mon !== v) { $('#tPayStart').value = mon; alert('Pay fortnights start on a Monday, so this was moved to ' + mon + '.'); }
   api('/api/settings', { method: 'POST', body: { payStart: mon } }).then(loadConfig); };
