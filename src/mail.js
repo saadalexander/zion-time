@@ -189,12 +189,24 @@ export function missingDetails(d) {
 // Dates and times are in the staff member's own time zone.
 export function invoiceCalc(inv, { number, issued = Date.now() } = {}) {
   const off = weekMonday(inv.start) - inv.start, rate = inv.rate || 0, payDays = Math.max(1, Number(inv.settings.payDays) || 7);
-  const lines = inv.entries.filter(e => e.end - e.start >= 60e3).sort((a, b) => a.start - b.start).map(e => {
-    const hours = r2((e.end - e.start) / H);
-    return { day: dayName(e.start + off), date: isoDay(e.start + off), time: `${clock(e.start + off)} – ${clock(e.end + off)}`, desc: e.desc.trim(), cat: e.cat || '', hours, amount: r2(hours * rate) };
+  const all = inv.entries.filter(e => e.end - e.start >= 60e3).sort((a, b) => a.start - b.start).map(e => {
+    const hours = r2((e.end - e.start) / H), week = mondayOf(e.start + off), fee = (inv.fees || {})[e.cat];
+    return { day: dayName(e.start + off), date: isoDay(e.start + off), time: `${clock(e.start + off)} – ${clock(e.end + off)}`, desc: e.desc.trim(), cat: e.cat || '', hours,
+      week, fee: fee && isoDay(week) >= fee.from ? fee : null };
   });
-  const hours = r2(lines.reduce((s, l) => s + l.hours, 0)), fees = r2(lines.reduce((s, l) => s + l.amount, 0)), mon = weekMonday(inv.start);
-  return { lines, hours, rate, fees, sup: r2(fees * (inv.super || 0) / 100), superPct: inv.super || 0, from: mon, to: mon + 13 * D,
+  // Hourly work at the person's rate.
+  const lines = all.filter(l => !l.fee).map(l => ({ ...l, amount: r2(l.hours * rate) }));
+  // Activities paid a fixed amount for each week they were worked (for example a coaching client).
+  const groups = new Map();
+  all.filter(l => l.fee).forEach(l => {
+    const k = `${l.cat}|${l.week}`, g = groups.get(k) || { cat: l.cat, week: shortRange(l.week, l.week + 6 * D), amount: l.fee.week, super: l.fee.super, hours: 0, lines: [] };
+    g.lines.push(l); g.hours = r2(g.hours + l.hours); groups.set(k, g);
+  });
+  const weekly = [...groups.values()], pct = inv.super || 0;
+  const services = r2(lines.reduce((s, l) => s + l.amount, 0)), feeTotal = r2(weekly.reduce((s, g) => s + g.amount, 0));
+  const hours = r2(all.reduce((s, l) => s + l.hours, 0)), mon = weekMonday(inv.start);
+  return { lines, weekly, hours, hourlyHours: r2(lines.reduce((s, l) => s + l.hours, 0)), services, feeTotal, rate, fees: r2(services + feeTotal),
+    sup: r2((services + weekly.filter(g => g.super).reduce((s, g) => s + g.amount, 0)) * pct / 100), superPct: pct, from: mon, to: mon + 13 * D,
     number: number || inv.nextNumber, issued: issued + off, due: issued + off + payDays * D, payDays };
 }
 function invoicePdf(inv, c, d) {
@@ -218,9 +230,23 @@ function invoicePdf(inv, c, d) {
     p.text(l.hours.toFixed(2), 470, y + 15, { size: 9, right: true }); p.text(money(l.amount, cur), R - 8, y + 15, { size: 9, right: true });
     y += h; p.box(L, y, R - L, 0.7, line);
   }
-  if (y + 220 > 800) { p.page(); y = 40; }
+  for (const g of c.weekly) {
+    if (y + 60 > 790) { p.page(); y = 48; }
+    y += 8; p.box(L, y, R - L, 24, soft);
+    p.text(`${g.cat}, week of ${g.week}`, L + 8, y + 16, { size: 9.5, bold: true }); p.text('Weekly fee', 470, y + 16, { size: 9, right: true, color: grey }); p.text(money(g.amount, cur), R - 8, y + 16, { size: 9.5, bold: true, right: true });
+    y += 24;
+    for (const l of g.lines) {
+      const what = wrap(l.desc || l.cat, 9, 300), h = 10 + what.length * 11 + 10;
+      if (y + h > 790) { p.page(); y = 48; }
+      p.text(l.day, L + 8, y + 13, { size: 8.5, color: grey }); what.forEach((t, i) => p.text(t, 128, y + 13 + i * 11, { size: 9 })); p.text(l.time, 128, y + 13 + what.length * 11, { size: 8, color: grey });
+      p.text(l.hours.toFixed(2), 470, y + 13, { size: 9, right: true }); p.text('included', R - 8, y + 13, { size: 8.5, right: true, color: grey });
+      y += h; p.box(L, y, R - L, 0.7, line);
+    }
+  }
+  if (y + 240 > 800) { p.page(); y = 40; }
   y += 24;
-  for (const [a, b, big] of [['Total hours', c.hours.toFixed(2)], ['Rate per hour', money(c.rate, cur)], [`Total payable (${cur || 'AUD'})`, money(c.fees, cur), true]]) {
+  const sums = c.weekly.length ? [['Total hours', c.hours.toFixed(2)], [`Hourly work (${c.hourlyHours.toFixed(2)} h x ${money(c.rate, cur)})`, money(c.services, cur)], ['Weekly fees', money(c.feeTotal, cur)]] : [['Total hours', c.hours.toFixed(2)], ['Rate per hour', money(c.rate, cur)]];
+  for (const [a, b, big] of [...sums, [`Total payable (${cur || 'AUD'})`, money(c.fees, cur), true]]) {
     if (big) { p.box(300, y - 9, R - 300, 1.2, dark); y += 8; }
     p.text(a, 300, y, { size: big ? 12 : 10, bold: !!big }); p.text(b, R - 8, y, { size: big ? 12 : 10, bold: !!big, right: true }); y += 18;
   }
@@ -237,17 +263,22 @@ export async function sendInvoice(env, inv, number) {
   const d = parseDetails(inv.details), c = invoiceCalc(inv, { number }), cur = inv.settings.currency, to = inv.settings, period = `${longDate(c.from)} – ${longDate(c.to)}`;
   let lastDay = '';
   const rows = c.lines.map(l => { const day = l.day !== lastDay ? l.day : ''; lastDay = l.day; return [td(day), td(`<b>${esc(l.desc || l.cat)}</b><br><span style="color:#686872;font-size:13px">${l.desc ? esc(l.cat) + ' · ' : ''}${l.time}</span>`), td(l.hours.toFixed(2), 1), td(money(l.amount, cur), 1)]; });
+  c.weekly.forEach(g => {
+    rows.push([`<td colspan="3" style="padding:9px 10px;background:#f4f4f2;font-weight:700">${esc(g.cat)}, week of ${g.week} <span style="font-weight:400;color:#686872">(weekly fee)</span></td>`, `<td style="padding:9px 10px;background:#f4f4f2;font-weight:700;text-align:right">${money(g.amount, cur)}</td>`]);
+    g.lines.forEach(l => rows.push([td(l.day), td(`${esc(l.desc || l.cat)}<br><span style="color:#686872;font-size:13px">${l.time}</span>`), td(l.hours.toFixed(2), 1), td('<span style="color:#686872">included</span>', 1)]));
+  });
+  const sumRows = c.weekly.length ? [[td('Total hours'), td(c.hours.toFixed(2), 1)], [td(`Hourly work (${c.hourlyHours.toFixed(2)} h × ${money(c.rate, cur)})`), td(money(c.services, cur), 1)], [td('Weekly fees'), td(money(c.feeTotal, cur), 1)]] : [[td('Total hours'), td(c.hours.toFixed(2), 1)], [td('Rate per hour'), td(money(c.rate, cur), 1)]];
   const gstLine = d.gst ? `Total includes GST of ${money(r2(c.fees / 11), cur)}.` : `No GST charged. ${d.legalName} is not registered for GST.`;
   await send(env, to.invoiceToEmail, {
     subject: `${d.gst ? 'Tax invoice' : 'Invoice'} ${c.number} from ${d.legalName}: ${money(c.fees, cur)}`,
     replyTo: d.email || undefined,
     html: layout(`${esc(inv.user)} submitted an invoice`, `<p><b>${c.number}</b> · ${period}<br>Due ${longDate(c.due)}. The PDF is attached.</p>
 ${table([['Date'], ['Work done'], ['Hours', 1], ['Amount', 1]], rows)}
-${table([['Summary'], ['', 1]], [[td('Total hours'), td(c.hours.toFixed(2), 1)], [td('Rate per hour'), td(money(c.rate, cur), 1)], [td('<b>Total payable</b>'), td(`<b>${money(c.fees, cur)}</b>`, 1)]])}
+${table([['Summary'], ['', 1]], [...sumRows, [td('<b>Total payable</b>'), td(`<b>${money(c.fees, cur)}</b>`, 1)]])}
 <p style="color:#686872;font-size:13px;margin:4px 0 14px">${esc(gstLine)}</p>
 <p style="background:#f4f4f2;border-radius:8px;padding:10px 12px"><b>Superannuation (${c.superPct}%): ${money(c.sup, cur)}</b><br>Pay this to ${esc(d.legalName)}'s super fund within 7 business days of paying the invoice (Payday Super). It is not part of the amount above.${d.superFund ? `<br>Fund: ${esc(d.superFund)}` : '<br>No super fund details on file yet.'}</p>
 <p><b>Pay to</b><br>${esc(d.legalName)}, ABN ${showAbn(d.abn)}<br>Account name: ${esc(d.accountName)}<br>BSB ${d.bsb.replace(/^(\d{3})(\d{3})$/, '$1-$2')} · Account ${esc(d.account)}<br>Reference: ${c.number}</p>`, env),
-    text: `${d.gst ? 'Tax invoice' : 'Invoice'} ${c.number} from ${d.legalName} (ABN ${showAbn(d.abn)})\n${period}, due ${longDate(c.due)}\n\n${c.lines.map(l => `${l.day} ${l.time}: ${l.desc || l.cat}${l.desc ? ` (${l.cat})` : ''}, ${l.hours.toFixed(2)} h, ${money(l.amount, cur)}`).join('\n')}\n\nTotal hours: ${c.hours.toFixed(2)}\nTotal payable: ${money(c.fees, cur)}\n${gstLine}\n\nSuperannuation (${c.superPct}%): ${money(c.sup, cur)}, paid separately to ${d.legalName}'s super fund${d.superFund ? ` (${d.superFund})` : ''}.\n\nPay to: ${d.accountName}, BSB ${d.bsb.replace(/^(\d{3})(\d{3})$/, '$1-$2')}, account ${d.account}, reference ${c.number}\n\nThe PDF is attached.`,
+    text: `${d.gst ? 'Tax invoice' : 'Invoice'} ${c.number} from ${d.legalName} (ABN ${showAbn(d.abn)})\n${period}, due ${longDate(c.due)}\n\n${c.lines.map(l => `${l.day} ${l.time}: ${l.desc || l.cat}${l.desc ? ` (${l.cat})` : ''}, ${l.hours.toFixed(2)} h, ${money(l.amount, cur)}`).join('\n')}${c.weekly.map(g => `\n\n${g.cat}, week of ${g.week}: ${money(g.amount, cur)} (weekly fee)\n${g.lines.map(l => `  ${l.day} ${l.time}: ${l.desc || l.cat}, ${l.hours.toFixed(2)} h`).join('\n')}`).join('')}\n\nTotal hours: ${c.hours.toFixed(2)}\nTotal payable: ${money(c.fees, cur)}\n${gstLine}\n\nSuperannuation (${c.superPct}%): ${money(c.sup, cur)}, paid separately to ${d.legalName}'s super fund${d.superFund ? ` (${d.superFund})` : ''}.\n\nPay to: ${d.accountName}, BSB ${d.bsb.replace(/^(\d{3})(\d{3})$/, '$1-$2')}, account ${d.account}, reference ${c.number}\n\nThe PDF is attached.`,
     attachments: [{ filename: `${c.number}.pdf`, type: 'application/pdf', disposition: 'attachment', content: invoicePdf(inv, c, d) }],
   });
   return c;

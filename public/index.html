@@ -417,7 +417,7 @@
         <li><b>Staff invoices are sent to</b>: your legal business name, ABN and email, which appear on every invoice, and how many days you have to pay. <b>Pay fortnights start on</b> sets which Monday each two-week invoice period starts on.</li>
         <li><b>Email</b> (in each person's row): their address. When you approve a week they're emailed, and told when their invoice is ready. When you click <b>Send back</b> you can add a note saying what to change.</li>
         <li><b>Email notifications</b>: choose whether you're emailed as staff log time, once a day, or not at all, and when they submit a week. Submitted invoices are always emailed to you with the PDF.</li>
-        <li><b>Activities</b>: add, recolour, rename or remove activities. The <b>For</b> column sets whether one is for <b>Everyone</b> or just one person. Staff manage their own under <b>✎ My activities</b>.</li>
+        <li><b>Activities</b>: add, recolour, rename or remove activities. In <b>Pay</b>, leave the amount empty to pay an activity at the person's hourly rate, or enter a fixed amount per week (from a Monday) for work like a coaching client. Any week with time logged on it earns the fee instead of hourly pay. The <b>For</b> column sets whether one is for <b>Everyone</b> or just one person. Staff manage their own under <b>✎ My activities</b>.</li>
       </ul>
     </div>
     <p class="hint" style="margin-top:22px">Questions? Ask your manager.</p>
@@ -799,6 +799,16 @@ async function saveModal() {
 }
 
 // ---------- team report ----------
+// Some activities pay a fixed amount for each week they're worked (e.g. a coaching client) instead of the hourly rate.
+const feeOf = e => { const c = [...(cfg.allCategories || []), ...(cfg.archivedCategories || [])].find(x => x.name === e.cat); return c && c.fee && dateStr(startOfWeek(e.start)) >= c.fee.from ? c.fee : null; };
+// One person's pay for a week: hourly work, plus each weekly fee earned (any time logged under that activity that week).
+function weekPay(u, list, from, to) {
+  const p = profile(u), rate = p.rate || 0, pct = (p.super || 0) / 100, mine = list.filter(e => e.user === u && overlap(e, from, to) > 0);
+  const hourlyMs = mine.filter(e => !feeOf(e)).reduce((s, e) => s + overlap(e, from, to), 0), fees = new Map();
+  mine.forEach(e => { const f = feeOf(e); if (f) fees.set(e.cat, f); });
+  const hourly = hourlyMs / H * rate, feeSum = [...fees.values()].reduce((s, f) => s + f.week, 0), superBase = hourly + [...fees.values()].filter(f => f.super).reduce((s, f) => s + f.week, 0);
+  return { pay: hourly + feeSum, sup: superBase * pct, fees, hasRate: !!rate || fees.size > 0 };
+}
 // One row per task, biggest first. Anything naming a single module ("Module 4: iron studies") is grouped under that
 // module; other tasks are grouped by what was typed, or by activity when nothing was typed.
 const TASK_COLORS = ['#257de0', '#f47230', '#00b894', '#f2a600', '#ee7fac', '#008a17', '#6a4ce2']; // no red: it reads as a warning
@@ -842,9 +852,9 @@ async function loadTeam() {
   let payTot = 0, supTot = 0;
   const detail = localStorage.zTeamView || 'grid'; $('#tDetail').value = detail;
   people.forEach(u => {
-    const tot = cell(u, from, to), pay = tot / H * (profile(u).rate || 0), sup = pay * (profile(u).super || 0) / 100; payTot += pay; supTot += sup;
+    const tot = cell(u, from, to), wp = weekPay(u, list, from, to), pay = wp.pay, sup = wp.sup; payTot += pay; supTot += sup;
     const sum = (es, a, b) => es.reduce((s, e) => s + overlap(e, a, b), 0);
-    t += `<tr class="who"><td>${esc(u)}</td>${dayList.map(d => { const v = cell(u, d, addDays(d, 1)); return `<td class="day">${v ? hrs(v) : '–'}</td>`; }).join('')}<td>${hrs(tot)}</td>${profile(u).rate ? `<td>${money(pay)}</td><td>${money(sup)}</td><td>${money(pay + sup)}</td>` : '<td><span class="hint">no rate</span></td><td></td><td></td>'}</tr>`;
+    t += `<tr class="who"><td>${esc(u)}</td>${dayList.map(d => { const v = cell(u, d, addDays(d, 1)); return `<td class="day">${v ? hrs(v) : '–'}</td>`; }).join('')}<td>${hrs(tot)}</td>${wp.hasRate ? `<td title="${wp.fees.size ? 'Includes weekly fees: ' + esc([...wp.fees].map(([c, f]) => `${c} ${money(f.week)}`).join(', ')) : ''}">${money(pay)}</td><td>${money(sup)}</td><td>${money(pay + sup)}</td>` : '<td><span class="hint">no rate</span></td><td></td><td></td>'}</tr>`;
     if (detail === 'totals') return;
     taskRows(list.filter(e => e.user === u), from, to).forEach(r => {
       const share = Math.round(100 * r.ms / tot), short = ms => String(Math.round(ms / H * 100) / 100);
@@ -893,10 +903,11 @@ async function loadTeam() {
   const forOpts = sel => `<option value="" ${!sel ? 'selected' : ''}>Everyone</option>` + cfg.users.map(u => `<option ${u === sel ? 'selected' : ''}>${esc(u)}</option>`).join('');
   $('#tCatOwner').innerHTML = forOpts($('#tCatOwner').value || '');
   const sortedCats = [...cfg.allCategories].sort((a, b) => (a.owner || '').localeCompare(b.owner || ''));
-  $('#aTable').innerHTML = `<tr><th>Colour</th><th style="text-align:left">Activity</th><th style="text-align:left">For</th><th>Hours this week</th><th></th></tr>` +
+  $('#aTable').innerHTML = `<tr><th>Colour</th><th style="text-align:left">Activity</th><th style="text-align:left">For</th><th style="text-align:left">Pay</th><th>Hours this week</th><th></th></tr>` +
     sortedCats.map(k => `<tr><td style="width:70px"><input type="color" data-cat-color="${esc(k.name)}" value="${k.color}" style="width:36px;height:28px;padding:1px;border:1px solid var(--line);border-radius:6px"></td>
       <td style="text-align:left"><input type="text" data-cat-name="${esc(k.name)}" value="${esc(k.name)}" style="width:100%;max-width:340px"></td>
       <td style="text-align:left"><select data-cat-owner="${esc(k.name)}">${forOpts(k.owner)}</select>${!k.owner && (cfg.hidden || []).some(([, c]) => c === k.name) ? ` <span class="hint">hidden by ${(cfg.hidden || []).filter(([, c]) => c === k.name).map(([p]) => esc(p)).join(', ')}</span>` : ''}</td>
+      <td style="text-align:left;white-space:nowrap"><span class="hint">$</span><input type="number" min="0" step="0.01" data-fee-week="${esc(k.name)}" value="${k.fee ? k.fee.week : ''}" placeholder="Hourly" title="Leave empty to pay this activity at the person's hourly rate. Or enter a fixed amount paid for each week it's worked." style="width:84px"><span class="hint"> /week from </span><input type="date" data-fee-from="${esc(k.name)}" value="${k.fee ? k.fee.from : ''}" title="The Monday the weekly fee starts"><label class="hint" style="margin-left:6px" title="Pay super on this weekly fee"><input type="checkbox" data-fee-super="${esc(k.name)}" ${!k.fee || k.fee.super ? 'checked' : ''}> + super</label></td>
       <td>${hrs(list.filter(e => e.cat === k.name).reduce((s, e) => s + overlap(e, from, to), 0))}</td>
       <td><div class="acts-cell"><button class="del" data-cat-remove="${esc(k.name)}" title="Remove">✕</button></div></td></tr>`).join('');
   const oldCats = cfg.archivedCategories || [];
@@ -915,9 +926,13 @@ async function loadTeam() {
     const q = v => `"${String(v).replace(/"/g, '""')}"`;
     const rows = [['Person', 'Date', 'Start', 'End', 'Hours', 'Activity', 'Description', 'Rate', 'Wages', 'Super %', 'Super', 'Total cost', 'Week status']].concat(
       list.sort((a, b) => a.start - b.start).map(e => {
-        const h = (end(e) - e.start) / H, rate = profile(e.user).rate || 0, sp = profile(e.user).super || 0, wage = h * rate;
+        const fee = feeOf(e), h = (end(e) - e.start) / H, rate = fee ? 0 : profile(e.user).rate || 0, sp = profile(e.user).super || 0, wage = h * rate;
+        if (fee) return [e.user, dateStr(e.start), timeStr(e.start), e.end === null ? 'running' : timeStr(e.end), h.toFixed(2), e.cat, e.desc, 'weekly fee', '0.00', sp, '0.00', '0.00', weekOf(e.user, from).status];
         return [e.user, dateStr(e.start), timeStr(e.start), e.end === null ? 'running' : timeStr(e.end), h.toFixed(2), e.cat, e.desc, rate, wage.toFixed(2), sp, (wage * sp / 100).toFixed(2), (wage * (1 + sp / 100)).toFixed(2), weekOf(e.user, from).status];
-      }));
+      }), ...people.flatMap(u => [...weekPay(u, list, from, to).fees].map(([cat, f]) => {
+        const sp = profile(u).super || 0, su = f.super ? f.week * sp / 100 : 0;
+        return [u, dateStr(from), '', '', '', cat, 'Weekly fee', '', f.week.toFixed(2), f.super ? sp : 0, su.toFixed(2), (f.week + su).toFixed(2), weekOf(u, from).status];
+      })));
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([rows.map(r => r.map(q).join(',')).join('\n')], { type: 'text/csv' }));
     a.download = `zion-time-${dateStr(from)}.csv`; a.click();
@@ -983,6 +998,13 @@ $('#aTable').addEventListener('change', async e => {
   try {
     if (t.dataset.catColor !== undefined) await api('/api/categories/update', { method: 'POST', body: { from: t.dataset.catColor, color: t.value } });
     if (t.dataset.catOwner !== undefined) await api('/api/categories/update', { method: 'POST', body: { from: t.dataset.catOwner, owner: t.value } });
+    const feeName = t.dataset.feeWeek ?? t.dataset.feeFrom ?? t.dataset.feeSuper;
+    if (feeName !== undefined) {
+      const row = t.closest('tr'), week = row.querySelector('[data-fee-week]').value.trim(), fromEl = row.querySelector('[data-fee-from]');
+      if (fromEl.value) { const mon = dateStr(startOfWeek(new Date(fromEl.value + 'T00:00').getTime())); if (mon !== fromEl.value) { fromEl.value = mon; alert('Weekly fees start on a Monday, so this was moved to ' + mon + '.'); } }
+      if (!week || (week && fromEl.value)) await api('/api/categories/update', { method: 'POST', body: { from: feeName, fee: { week, from: fromEl.value, super: row.querySelector('[data-fee-super]').checked } } });
+      else return; // wait for the start date
+    }
     if (t.dataset.catName !== undefined && t.value.trim() && t.value.trim() !== t.dataset.catName)
       await api('/api/categories/update', { method: 'POST', body: { from: t.dataset.catName, name: t.value } });
   } catch {}
@@ -1054,7 +1076,7 @@ $('#mSave').onclick = saveModal;
 function renderCats() {
   const mine = (cfg.allCategories || []).filter(c => c.owner === user), shared = (cfg.allCategories || []).filter(c => !c.owner);
   $('#catsTitle').textContent = cfg.role === 'team' ? 'My activities' : `Activities for ${user}`;
-  $('#catsOwn').innerHTML = mine.map(c => `<div class="catrow"><input type="color" data-own-color="${esc(c.name)}" value="${c.color}"><input type="text" data-own-name="${esc(c.name)}" value="${esc(c.name)}"><button class="del" data-own-remove="${esc(c.name)}" title="Remove">✕</button></div>`).join('')
+  $('#catsOwn').innerHTML = mine.map(c => `<div class="catrow"><input type="color" data-own-color="${esc(c.name)}" value="${c.color}"><input type="text" data-own-name="${esc(c.name)}" value="${esc(c.name)}"><button class="del" data-own-remove="${esc(c.name)}" title="Remove">✕</button></div>${c.fee ? `<p class="hint" style="margin:-2px 0 8px 44px">Paid ${money(c.fee.week)} for each week you log time on it, from ${new Date(c.fee.from + 'T00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' })}${c.fee.super ? ', plus super' : ''}.</p>` : ''}`).join('')
     || '<p class="hint" style="margin:4px 0">None yet. Add the kinds of work you do below.</p>';
   const old = (cfg.archivedCategories || []).filter(c => c.owner === user);
   $('#catsOwnOld').innerHTML = old.length ? 'Removed: ' + old.map(c => `${esc(c.name)} <button class="link" data-own-restore="${esc(c.name)}">Restore</button>`).join(' · ') : '';
@@ -1193,11 +1215,12 @@ function renderInvoice() {
       <div><b>Bill to</b>${esc(to.invoiceToName || '')}${to.invoiceToAbn ? '\nABN ' + showAbn(to.invoiceToAbn) : ''}${to.invoiceToEmail ? '\n' + esc(to.invoiceToEmail) : ''}</div>
     </div>
     <table class="lines"><tr><th>Date</th><th style="text-align:left">Work done</th><th>Hours</th><th>Amount</th></tr>
-      ${c.lines.map(l => { const day = l.day !== last ? l.day : ''; last = l.day; return `<tr><td>${esc(day)}</td><td><b>${esc(l.desc || l.cat)}</b><small>${l.desc ? esc(l.cat) + ' · ' : ''}${esc(l.time)}</small></td><td>${l.hours.toFixed(2)}</td><td>${money(l.amount)}</td></tr>`; }).join('') || '<tr><td colspan="4" class="hint">No time in this fortnight.</td></tr>'}
+      ${c.lines.map(l => { const day = l.day !== last ? l.day : ''; last = l.day; return `<tr><td>${esc(day)}</td><td><b>${esc(l.desc || l.cat)}</b><small>${l.desc ? esc(l.cat) + ' · ' : ''}${esc(l.time)}</small></td><td>${l.hours.toFixed(2)}</td><td>${money(l.amount)}</td></tr>`; }).join('') || (c.weekly.length ? '' : '<tr><td colspan="4" class="hint">No time in this fortnight.</td></tr>')}
+      ${c.weekly.map(g => `<tr><td colspan="3" style="background:var(--bg);font-weight:700">${esc(g.cat)}, week of ${esc(g.week)} <span class="hint" style="font-weight:400">(weekly fee)</span></td><td style="background:var(--bg);font-weight:700">${money(g.amount)}</td></tr>` + g.lines.map(l => `<tr><td>${esc(l.day)}</td><td><b>${esc(l.desc || l.cat)}</b><small>${esc(l.time)}</small></td><td>${l.hours.toFixed(2)}</td><td class="hint">included</td></tr>`).join('')).join('')}
     </table>
     <div class="inv-sum">
       <div><span>Total hours</span><span>${c.hours.toFixed(2)}</span></div>
-      <div><span>Rate per hour</span><span>${money(c.rate)}</span></div>
+      ${c.weekly.length ? `<div><span>Hourly work (${c.hourlyHours.toFixed(2)} h × ${money(c.rate)})</span><span>${money(c.services)}</span></div><div><span>Weekly fees</span><span>${money(c.feeTotal)}</span></div>` : `<div><span>Rate per hour</span><span>${money(c.rate)}</span></div>`}
       <div class="grand"><span>Total payable</span><span>${money(c.fees)}</span></div>
     </div>
     <p class="inv-note">${gst ? `Total includes GST of ${money(Math.round(c.fees / 11 * 100) / 100)}.` : `No GST has been charged. ${esc(nm)} is not registered for GST.`}</p>

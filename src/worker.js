@@ -92,10 +92,11 @@ async function loadInvoice(env, user, starts) {
       : 'Your invoice covers the whole fortnight, so it will be ready once both weeks are approved.') };
   }
   const from = weeks[0].start, to = weeks[1].end;
-  const [person, rows, sets] = await env.DB.batch([
+  const [person, rows, sets, fees] = await env.DB.batch([
     env.DB.prepare('SELECT name, rate, super, invoice_details FROM people WHERE name = ?').bind(user),
     env.DB.prepare('SELECT * FROM entries WHERE person = ? AND start_ms >= ? AND start_ms < ? AND end_ms IS NOT NULL ORDER BY start_ms').bind(user, from, to),
     env.DB.prepare('SELECT key, value FROM settings'),
+    env.DB.prepare('SELECT name, fee_week, fee_from, fee_super FROM categories WHERE fee_week > 0'),
   ]);
   const p0 = person.results[0] || {}, settings = { ...SETTINGS };
   sets.results.forEach(r => { settings[r.key] = r.value; });
@@ -103,6 +104,7 @@ async function loadInvoice(env, user, starts) {
     user, weeks: starts, start: from, end: to, approvedAt: Math.max(...weeks.map(w => w.at)),
     rate: p0.rate || 0, super: p0.super || 0, details: p0.invoice_details || '',
     entries: rows.results.map(toEntry), settings,
+    fees: Object.fromEntries(fees.results.map(f => [f.name, { week: f.fee_week, from: f.fee_from || '', super: !!f.fee_super }])),
   };
 }
 
@@ -130,8 +132,8 @@ async function api(req, env, url, ctx) {
   if (p === '/api/config' && method === 'GET') {
     const [ppl, cats, sets, hid] = await env.DB.batch([
       env.DB.prepare('SELECT name, rate, super, goal, archived, email, passcode_hash IS NOT NULL AS has_code FROM people ORDER BY rowid'),
-      manager ? env.DB.prepare('SELECT name, color, archived, owner FROM categories ORDER BY sort, rowid')
-        : env.DB.prepare('SELECT name, color, archived, owner FROM categories WHERE owner IS NULL OR owner = ? ORDER BY sort, rowid').bind(me),
+      manager ? env.DB.prepare('SELECT name, color, archived, owner, fee_week, fee_from, fee_super FROM categories ORDER BY sort, rowid')
+        : env.DB.prepare('SELECT name, color, archived, owner, fee_week, fee_from, fee_super FROM categories WHERE owner IS NULL OR owner = ? ORDER BY sort, rowid').bind(me),
       env.DB.prepare('SELECT key, value FROM settings'),
       manager ? env.DB.prepare('SELECT person, name FROM hidden_categories') : env.DB.prepare('SELECT person, name FROM hidden_categories WHERE person = ?').bind(me),
     ]);
@@ -146,8 +148,8 @@ async function api(req, env, url, ctx) {
       users: pick(people, false).map(r => r.name),
       archivedUsers: manager ? pick(ppl.results, true).map(r => r.name) : [],
       // owner null = everyone's activity; otherwise it belongs to that person. hidden = shared ones a person has hidden.
-      categories: pick(cats.results, false).map(({ name, color, owner }) => ({ name, color, owner })),
-      archivedCategories: pick(cats.results, true).map(({ name, color, owner }) => ({ name, color, owner })), // still colour old entries
+      categories: pick(cats.results, false).map(({ name, color, owner, fee_week, fee_from, fee_super }) => ({ name, color, owner, ...(fee_week ? { fee: { week: fee_week, from: fee_from || '', super: !!fee_super } } : {}) })),
+      archivedCategories: pick(cats.results, true).map(({ name, color, owner, fee_week, fee_from, fee_super }) => ({ name, color, owner, ...(fee_week ? { fee: { week: fee_week, from: fee_from || '', super: !!fee_super } } : {}) })), // still colour old entries
       hidden: hid.results.map(r => [r.person, r.name]),
     });
   }
@@ -240,8 +242,21 @@ async function api(req, env, url, ctx) {
       owner = body.owner ? String(body.owner) : null;
       if (owner && !(await knownPerson(env, owner))) return fail(400, 'Unknown person.');
     }
+    // A weekly fee instead of the hourly rate (manager only). An empty amount goes back to hourly.
+    let fee = [];
+    if (body.fee !== undefined) {
+      if (!manager) return fail(403, 'Only a manager can set pay for an activity.');
+      const amt = Number(body.fee?.week), from = String(body.fee?.from || '');
+      if (body.fee?.week === '' || body.fee?.week == null || amt === 0) fee = [env.DB.prepare('UPDATE categories SET fee_week = NULL, fee_from = NULL WHERE name = ?').bind(cur.name)];
+      else {
+        if (!(amt > 0 && amt < 100000)) return fail(400, 'Enter the weekly amount in dollars, for example 92.99.');
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || new Date(from + 'T00:00:00Z').getUTCDay() !== 1) return fail(400, 'Pick the Monday the weekly fee starts from.');
+        fee = [env.DB.prepare('UPDATE categories SET fee_week = ?, fee_from = ?, fee_super = ? WHERE name = ?').bind(Math.round(amt * 100) / 100, from, body.fee?.super === false ? 0 : 1, cur.name)];
+      }
+    }
     // Renaming relabels past time too (including locked weeks — only the label changes).
     await env.DB.batch([
+      ...fee,
       env.DB.prepare('UPDATE categories SET name = ?, color = COALESCE(?, color), owner = ? WHERE name = ?').bind(to, body.color ? color(body.color) : null, owner, from),
       env.DB.prepare('UPDATE entries SET category = ? WHERE category = ?').bind(to, from),
       env.DB.prepare('UPDATE hidden_categories SET name = ? WHERE name = ?').bind(to, from),

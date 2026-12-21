@@ -38,7 +38,10 @@ CREATE TABLE IF NOT EXISTS categories (   -- activities staff pick from
   color TEXT NOT NULL,
   sort INTEGER NOT NULL DEFAULT 0,
   archived INTEGER NOT NULL DEFAULT 0,    -- removed but history kept
-  owner TEXT                              -- NULL = everyone; otherwise this person's own activity
+  owner TEXT,                             -- NULL = everyone; otherwise this person's own activity
+  fee_week REAL,                          -- a fixed amount per week worked, instead of the hourly rate
+  fee_from TEXT,                          -- first week (Monday, YYYY-MM-DD) the fee applies
+  fee_super INTEGER NOT NULL DEFAULT 1    -- 1 = super is paid on the fee
 );
 CREATE TABLE IF NOT EXISTS hidden_categories (person TEXT NOT NULL, name TEXT NOT NULL, PRIMARY KEY (person, name)); -- shared activities hidden from someone's list
 INSERT OR IGNORE INTO categories (name, color, sort) VALUES
