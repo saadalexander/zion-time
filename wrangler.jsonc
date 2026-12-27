@@ -11,4 +11,6 @@
   "triggers": { "crons": ["*/10 * * * *"] },
   "vars": { "MAIL_FROM": "notifications@time.example.com", "APP_URL": "https://time.example.com" }
   // Secrets (set with `npx wrangler secret put NAME`): TEAM_CODE, MANAGER_CODE, SESSION_SECRET
+  // Leave SESSION_SECRET as it is: every staff code and the manager's phone codes depend on it.
+  // Optional secret ALERT_EMAIL: sign-in and bank change warnings go there too, whatever the address in the Team report says.
 }

@@ -41,7 +41,8 @@ async function send(env, to, { subject, html, text, attachments, replyTo }) {
   return env.EMAIL.send({ from: { email: env.MAIL_FROM, name: 'ZION Time' }, to, subject: subject.replace(/[\r\n]+/g, ' ').slice(0, 200), html, text, ...(attachments ? { attachments } : {}), ...(replyTo ? { replyTo } : {}) });
 }
 // to: a staff member's address, or nothing for the manager
-export const queued = (env, m, to = null) => env.DB.prepare('INSERT INTO outbox (id, subject, html, body, created, to_addr) VALUES (?, ?, ?, ?, ?, ?)').bind(crypto.randomUUID(), m.subject, m.html, m.text, Date.now(), to);
+// `when` and `binds`: only queue it if that is true
+export const queued = (env, m, to = null, when = '1', binds = []) => env.DB.prepare(`INSERT INTO outbox (id, subject, html, body, created, to_addr) SELECT ?, ?, ?, ?, ?, ? WHERE ${when}`).bind(crypto.randomUUID(), m.subject, m.html, m.text, Date.now(), to, ...binds);
 // Send everything waiting (failed emails are retried for 7 days). Each email is claimed first, so two runs at once don't send it twice.
 export async function flush(env) {
   const now = Date.now(), free = now - 2 * 60e3;
@@ -63,6 +64,37 @@ export const testEmail = async (env, to) => send(env, to, {
   html: layout('Notifications are working', '<p>You\'ll get an email here when your staff log time, submit a week or submit an invoice.</p><p style="color:#686872">Choose which emails you get in the Team report.</p>', env),
   text: `Notifications are working. You'll get an email here when your staff log time, submit a week or submit an invoice.\n\n${env.APP_URL}`,
 });
+
+// A plain warning email. Blank lines in the text start a new paragraph.
+export const alertMail = (env, subject, text) => ({ subject, html: layout(esc(subject), text.split('\n\n').map(p => `<p>${esc(p)}</p>`).join(''), env), text: `${text}\n\n${env.APP_URL}` });
+
+// ---------- bank and super details ----------
+const BANK = [['accountName', 'account name'], ['bsb', 'BSB'], ['account', 'account number'], ['superFund', 'super fund details']];
+// What changed, in words. Only ever the last 3 digits.
+export function bankChange(old, next) {
+  const list = BANK.filter(([k]) => old[k] !== next[k]);
+  return list.length ? { what: list.map(([k, name]) => name + (!next[k] ? ' (removed)' : /^\d{6,}$/.test(next[k]) && k !== 'superFund' && k !== 'accountName' ? ` (now ends in ${next[k].slice(-3)})` : '')).join(', '), first: list.every(([k]) => !old[k]) } : null;
+}
+export const bankMails = (env, person, by, { what }, hasEmail) => ({
+  staff: alertMail(env, 'Your bank or super details were changed', `Hi ${person.split(/\s+/)[0]}, your details in ZION Time were just changed by ${by === person ? 'someone signed in as you' : 'your manager'}.\n\nChanged: ${what}.\n\nIf this was you, there's nothing to do. If it wasn't, call your manager straight away.`),
+  manager: alertMail(env, `Bank or super details changed: ${person}`, `${by === person ? `Someone signed in as ${person}` : 'Someone signed in as the manager'} just changed ${person}'s details in ZION Time.\n\nChanged: ${what}.\n\nBefore you next pay ${person}, call them and check. ${hasEmail ? 'They were emailed too.' : 'They have no email address in the Team report, so only you were told.'}`),
+});
+const onDay = (t, timeZone) => new Intl.DateTimeFormat('en-AU', { timeZone, day: 'numeric', month: 'long', year: 'numeric' }).format(t);
+// Changes the manager hasn't seen on an invoice from an earlier fortnight. Filling details in for the first time, before any invoice, isn't a change.
+export async function bankNote(env, person, start, timeZone) {
+  const last = (await env.DB.prepare('SELECT MAX(COALESCE(first_sent, sent_at)) AS at FROM invoices WHERE person = ? AND start_ms < ?').bind(person, start - 1.5 * D).first()).at;
+  const { results } = await env.DB.prepare('SELECT at, changed_by, what FROM bank_log WHERE person = ? AND at > ? AND (first = 0 OR ?) ORDER BY at DESC LIMIT 5').bind(person, last || 0, last ? 1 : 0).all();
+  return results.map(r => `${onDay(r.at, timeZone)}: ${r.what}, by ${r.changed_by}`);
+}
+// For the Team report: people whose details changed after their last invoice, or in time for the newest one.
+export async function bankNotes(env) {
+  const [log, sent] = await env.DB.batch([env.DB.prepare('SELECT person, at, what, first FROM bank_log ORDER BY at'), env.DB.prepare('SELECT person, COALESCE(first_sent, sent_at) AS at FROM invoices ORDER BY at')]), out = {};
+  for (const r of log.results) {
+    const [last = 0, prev = 0] = sent.results.filter(i => i.person === r.person).map(i => i.at).reverse();
+    if (r.at > last ? last || !r.first : r.at > prev && (prev || !r.first) && last > Date.now() - 45 * D) out[r.person] = { at: r.at, what: r.what, invoiced: r.at <= last };
+  }
+  return out;
+}
 
 // ---------- time logged ----------
 // Runs every 10 minutes. Waits until someone has stopped logging for 10 minutes (an hour at most),
@@ -154,7 +186,7 @@ export async function weekEmail(env, person, start, end) {
 }
 
 // ---------- invoices ----------
-// What an invoice must show (Shrey's agreement clause 4.2, and the ATO's tax invoice rules):
+// What an invoice must show (the ATO's tax invoice rules):
 // both parties' legal names and ABNs, date, a sequential number, the period, each date with its hours and what was done,
 // the rate and total, super shown as paid separately to the fund, and bank details.
 
@@ -259,7 +291,7 @@ function invoicePdf(inv, c, d) {
   [`Please pay by ${longDate(c.due)} (${c.payDays} days) to:`, `Account name: ${d.accountName}`, `BSB: ${d.bsb.replace(/^(\d{3})(\d{3})$/, '$1-$2')}    Account: ${d.account}`, `Reference: ${c.number}`].forEach(t => { p.text(t, L, y); y += 14; });
   return p.bytes();
 }
-export async function sendInvoice(env, inv, number) {
+export async function sendInvoice(env, inv, number, bank = []) {
   const d = parseDetails(inv.details), c = invoiceCalc(inv, { number }), cur = inv.settings.currency, to = inv.settings, period = `${longDate(c.from)} – ${longDate(c.to)}`;
   let lastDay = '';
   const rows = c.lines.map(l => { const day = l.day !== lastDay ? l.day : ''; lastDay = l.day; return [td(day), td(`<b>${esc(l.desc || l.cat)}</b><br><span style="color:#686872;font-size:13px">${l.desc ? esc(l.cat) + ' · ' : ''}${l.time}</span>`), td(l.hours.toFixed(2), 1), td(money(l.amount, cur), 1)]; });
@@ -272,13 +304,13 @@ export async function sendInvoice(env, inv, number) {
   await send(env, to.invoiceToEmail, {
     subject: `${d.gst ? 'Tax invoice' : 'Invoice'} ${c.number} from ${d.legalName}: ${money(c.fees, cur)}`,
     replyTo: d.email || undefined,
-    html: layout(`${esc(inv.user)} submitted an invoice`, `<p><b>${c.number}</b> · ${period}<br>Due ${longDate(c.due)}. The PDF is attached.</p>
+    html: layout(`${esc(inv.user)} submitted an invoice`, `${bank.length ? `<p style="background:#fbe9e6;border:1px solid #f1c3bb;color:#9b2f22;border-radius:8px;padding:10px 12px"><b>Bank details changed since the last invoice</b><br>${bank.map(esc).join('<br>')}<br>Call ${esc(inv.user)} and check before you pay.</p>` : ''}<p><b>${esc(c.number)}</b> · ${period}<br>Due ${longDate(c.due)}. The PDF is attached.</p>
 ${table([['Date'], ['Work done'], ['Hours', 1], ['Amount', 1]], rows)}
 ${table([['Summary'], ['', 1]], [...sumRows, [td('<b>Total payable</b>'), td(`<b>${money(c.fees, cur)}</b>`, 1)]])}
 <p style="color:#686872;font-size:13px;margin:4px 0 14px">${esc(gstLine)}</p>
 <p style="background:#f4f4f2;border-radius:8px;padding:10px 12px"><b>Superannuation (${c.superPct}%): ${money(c.sup, cur)}</b><br>Pay this to ${esc(d.legalName)}'s super fund within 7 business days of paying the invoice (Payday Super). It is not part of the amount above.${d.superFund ? `<br>Fund: ${esc(d.superFund)}` : '<br>No super fund details on file yet.'}</p>
-<p><b>Pay to</b><br>${esc(d.legalName)}, ABN ${showAbn(d.abn)}<br>Account name: ${esc(d.accountName)}<br>BSB ${d.bsb.replace(/^(\d{3})(\d{3})$/, '$1-$2')} · Account ${esc(d.account)}<br>Reference: ${c.number}</p>`, env),
-    text: `${d.gst ? 'Tax invoice' : 'Invoice'} ${c.number} from ${d.legalName} (ABN ${showAbn(d.abn)})\n${period}, due ${longDate(c.due)}\n\n${c.lines.map(l => `${l.day} ${l.time}: ${l.desc || l.cat}${l.desc ? ` (${l.cat})` : ''}, ${l.hours.toFixed(2)} h, ${money(l.amount, cur)}`).join('\n')}${c.weekly.map(g => `\n\n${g.cat}, week of ${g.week}: ${money(g.amount, cur)} (weekly fee)\n${g.lines.map(l => `  ${l.day} ${l.time}: ${l.desc || l.cat}, ${l.hours.toFixed(2)} h`).join('\n')}`).join('')}\n\nTotal hours: ${c.hours.toFixed(2)}\nTotal payable: ${money(c.fees, cur)}\n${gstLine}\n\nSuperannuation (${c.superPct}%): ${money(c.sup, cur)}, paid separately to ${d.legalName}'s super fund${d.superFund ? ` (${d.superFund})` : ''}.\n\nPay to: ${d.accountName}, BSB ${d.bsb.replace(/^(\d{3})(\d{3})$/, '$1-$2')}, account ${d.account}, reference ${c.number}\n\nThe PDF is attached.`,
+<p><b>Pay to</b><br>${esc(d.legalName)}, ABN ${showAbn(d.abn)}<br>Account name: ${esc(d.accountName)}<br>BSB ${d.bsb.replace(/^(\d{3})(\d{3})$/, '$1-$2')} · Account ${esc(d.account)}<br>Reference: ${esc(c.number)}</p>`, env),
+    text: `${bank.length ? `BANK DETAILS CHANGED SINCE THE LAST INVOICE\n${bank.join('\n')}\nCall ${inv.user} and check before you pay.\n\n` : ''}${d.gst ? 'Tax invoice' : 'Invoice'} ${c.number} from ${d.legalName} (ABN ${showAbn(d.abn)})\n${period}, due ${longDate(c.due)}\n\n${c.lines.map(l => `${l.day} ${l.time}: ${l.desc || l.cat}${l.desc ? ` (${l.cat})` : ''}, ${l.hours.toFixed(2)} h, ${money(l.amount, cur)}`).join('\n')}${c.weekly.map(g => `\n\n${g.cat}, week of ${g.week}: ${money(g.amount, cur)} (weekly fee)\n${g.lines.map(l => `  ${l.day} ${l.time}: ${l.desc || l.cat}, ${l.hours.toFixed(2)} h`).join('\n')}`).join('')}\n\nTotal hours: ${c.hours.toFixed(2)}\nTotal payable: ${money(c.fees, cur)}\n${gstLine}\n\nSuperannuation (${c.superPct}%): ${money(c.sup, cur)}, paid separately to ${d.legalName}'s super fund${d.superFund ? ` (${d.superFund})` : ''}.\n\nPay to: ${d.accountName}, BSB ${d.bsb.replace(/^(\d{3})(\d{3})$/, '$1-$2')}, account ${d.account}, reference ${c.number}\n\nThe PDF is attached.`,
     attachments: [{ filename: `${c.number}.pdf`, type: 'application/pdf', disposition: 'attachment', content: invoicePdf(inv, c, d) }],
   });
   return c;
