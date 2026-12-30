@@ -481,14 +481,28 @@ async function loadTeam() {
     const tot = cell(u, from, to), wp = weekPay(u, list, from, to), pay = wp.pay, sup = wp.sup; payTot += pay; supTot += sup;
     const sum = (es, a, b) => es.reduce((s, e) => s + overlap(e, a, b), 0);
     t += `<tr class="who"><td>${esc(u)}</td>${dayList.map(d => { const v = cell(u, d, addDays(d, 1)); return `<td class="day">${v ? hrs(v) : '–'}</td>`; }).join('')}<td>${hrs(tot)}</td>${wp.hasRate ? `<td title="${wp.fees.size ? 'Includes weekly fees: ' + esc([...wp.fees].map(([c, f]) => `${c} ${money(f.week)}`).join(', ')) : ''}">${money(pay)}</td><td>${money(sup)}</td><td>${money(pay + sup)}</td>` : '<td><span class="hint">no rate</span></td><td></td><td></td>'}</tr>`;
-    if (detail === 'totals') return;
-    taskRows(list.filter(e => e.user === u), from, to).forEach(r => {
-      const share = Math.round(100 * r.ms / tot), short = ms => String(Math.round(ms / H * 100) / 100);
+    const rate = profile(u).rate || 0, pct = (profile(u).super || 0) / 100;
+    // An activity with a weekly fee that hasn't started yet (its time is still paid hourly).
+    const feeLater = e => { const c = [...(cfg.allCategories || []), ...(cfg.archivedCategories || [])].find(x => x.name === e.cat); return c && c.fee && !feeOf(e) ? c.fee : null; };
+    const short = d => new Date(d + 'T00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+    if (detail !== 'totals') taskRows(list.filter(e => e.user === u), from, to).forEach(r => {
+      const share = Math.round(100 * r.ms / tot), num = ms => String(Math.round(ms / H * 100) / 100);
       t += `<tr class="task"><td><div class="name"><span class="dot" style="background:${r.color};margin-right:8px"></span>${esc(r.name)}</div><div class="sub">${esc(r.sub)}</div></td>${dayList.map(d => {
         const b = addDays(d, 1), on = r.es.filter(e => overlap(e, d, b) > 0).sort((x, y) => x.start - y.start), v = sum(on, d, b);
         const times = on.map(e => `${timeStr(Math.max(e.start, d))}–${e.end === null ? 'now' : timeStr(Math.min(e.end, b))}`);
-        return v ? `<td class="day" title="${esc(`${r.name}, ${times.join(', ')}`)}">${short(v)}${detail === 'times' ? times.map(x => `<small style="color:var(--mut)">${x}</small>`).join('') : ''}<div class="blk" style="height:${Math.max(4, Math.round(v / H * px))}px;background:${r.color}"></div></td>` : '<td class="day"><div class="none"></div></td>';
-      }).join('')}<td class="sum">${short(r.ms)}</td><td class="share" colspan="3"><div class="meter"><div><i style="width:${share}%;background:${r.color}"></i></div>${share < 1 ? 'under 1' : share}%</div></td></tr>`;
+        return v ? `<td class="day" title="${esc(`${r.name}, ${times.join(', ')}`)}">${num(v)}${detail === 'times' ? times.map(x => `<small style="color:var(--mut)">${x}</small>`).join('') : ''}<div class="blk" style="height:${Math.max(4, Math.round(v / H * px))}px;background:${r.color}"></div></td>` : '<td class="day"><div class="none"></div></td>';
+      }).join('')}<td class="sum">${num(r.ms)}</td><td class="share" colspan="3"><div class="meter"><div><i style="width:${share}%;background:${r.color}"></i></div>${share < 1 ? 'under 1' : share}%</div><div class="paylbl">${payLabel(r.es)}</div></td></tr>`;
+    });
+    // How this row is paid: at the hourly rate, or inside a weekly fee.
+    function payLabel(es) {
+      const hourly = es.filter(e => !feeOf(e)), hourlyMs = sum(hourly, from, to), later = hourly.map(feeLater).find(Boolean), parts = [];
+      if (hourlyMs) parts.push(rate ? `${money(rate)}/h · <b>${money(hourlyMs / H * rate)}</b>${later ? ` <span title="This activity's weekly fee starts later, so this time is paid hourly">(weekly fee starts ${short(later.from)})</span>` : ''}` : 'Hourly · <b>no rate set</b>');
+      if (es.some(feeOf)) parts.push('<span class="infee">In weekly fee</span>');
+      return parts.join(' + ');
+    }
+    // One line for each weekly fee earned this week, so the person's wages add up.
+    [...wp.fees].forEach(([cat, f]) => {
+      t += `<tr class="feeline"><td><div class="name">Weekly fee · ${esc(cat)}</div><div class="sub">Any time logged on it this week earns the fee instead of hourly pay${f.super ? ', plus super' : ''}</div></td>${dayList.map(() => '<td class="day"></td>').join('')}<td></td><td>${money(f.week)}</td><td>${f.super ? money(f.week * pct) : '<span class="hint">no super</span>'}</td><td>${money(f.week * (1 + (f.super ? pct : 0)))}</td></tr>`;
     });
   });
   const all = list.reduce((s, e) => s + overlap(e, from, to), 0);
