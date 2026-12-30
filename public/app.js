@@ -251,6 +251,7 @@ function render() {
   $('#byCat').innerHTML = Object.entries(by).sort((a, b) => b[1] - a[1]).map(([c, ms]) =>
     `<div class="bar"><span class="dot" style="background:${color(c)}"></span><span style="width:120px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(c)}</span><span class="track"><i style="width:${100*ms/max}%;background:${color(c)}"></i></span><span>${hm(ms)}</span></div>`
   ).join('') || '<div class="hint">Nothing tracked yet this week.</div>';
+  $('#payCard').innerHTML = payCard(user); $('#payCard').hidden = !$('#payCard').innerHTML;
   const seen = new Set(), rec = [];
   [...entries].sort((a, b) => b.start - a.start).forEach(e => { const k = e.desc + '|' + e.cat; if (!seen.has(k) && rec.length < 8) { seen.add(k); rec.push(e); } });
   $('#recent').innerHTML = rec.map(e => `<div class="recent"><span class="dot" style="background:${color(e.cat)}"></span><span class="t" title="${esc(e.cat)}">${esc(e.desc || e.cat)}</span><button data-resume="${esc(e.id)}">▶</button></div>`).join('') || '<div class="hint">Your recent tasks appear here.</div>';
@@ -528,6 +529,8 @@ async function loadTeam() {
         : `<button data-act="rename" data-u="${esc(u)}" title="Rename">✎</button><button data-act="remove" data-u="${esc(u)}" title="Remove" class="del">✕</button>`}</div></td></tr>`;
   });
   $('#pTable').innerHTML = p;
+  const plans = cfg.users.map(u => payCard(u, true)).filter(Boolean);
+  $('#tPay').innerHTML = plans.join(''); $('#tPayHead').hidden = $('#tPay').hidden = !plans.length;
   loadSignin();
   // submitted weeks waiting for approval, whichever week is on screen
   const waiting = weeks.filter(w => w.status === 'submitted').sort((a, b) => a.start - b.start), df = new Intl.DateTimeFormat(undefined, { day: 'numeric', month: 'short' });
@@ -811,6 +814,34 @@ setInterval(() => {
   const busy = drag || editing || (document.activeElement && document.activeElement.matches('#sheet input, #clock, #newDesc'));
   if (!$('#meView').hidden && !busy) load();
 }, 30000);
+// ---------- pay rises ----------
+// A person's pay plan (from their contract) lists each step, its rate and the earliest date it can start.
+// The step they're on is worked out from their hourly rate, so raising the rate moves the card on by itself.
+function payCard(u, wide) {
+  const pr = profile(u), plan = pr.payPlan; if (!plan?.steps?.length) return '';
+  const day = iso => { const m = String(iso || '').match(/^(\d{4})-(\d{2})-(\d{2})$/); return m ? new Date(+m[1], m[2] - 1, +m[3]).getTime() : null; };
+  const df = (t, y) => new Date(t).toLocaleDateString(undefined, { day: 'numeric', month: 'short', ...(y ? { year: 'numeric' } : {}) });
+  const steps = plan.steps, rate = Number(pr.rate) || 0, today = startOfDay(Date.now());
+  let at = 0; steps.forEach((s, i) => { if (s.rate != null && s.rate <= rate + 0.005) at = i; });
+  const cur = steps[at], next = steps[at + 1];
+  let head;
+  if (!next) head = `<div class="pc-k">Pay plan</div><div class="pc-t">${esc(cur.title)}</div><div class="pc-r">${money(cur.rate)}/h · top of the plan</div>`;
+  else {
+    const from = day(next.from), was = day(cur.from) ?? from, left = from == null ? null : Math.round((from - today) / D);
+    const pct = next.rate != null && cur.rate ? ` <span class="pc-m">+${(Math.round((next.rate / cur.rate - 1) * 1000) / 10)}%</span>` : '';
+    const pay = from == null ? '' : `New pay starts the pay fortnight after, from ${df(addDays(fortnightOf(Math.max(from, today)), 14), true)}.`;
+    const span = from != null && was != null && from > was ? Math.min(1, Math.max(0, (today - was) / (from - was))) : 0;
+    head = `<div class="pc-k">Next pay rise</div><div class="pc-t">${esc(next.title)}</div>
+      <div class="pc-r">${money(cur.rate)} → <b>${next.rate != null ? money(next.rate) + '/h' : esc(next.note || 'By agreement')}</b>${pct}</div>
+      <div class="pc-m">${esc(next.note || 'Review')}${from != null ? `, earliest <b>${df(from, true)}</b>` : ''}${left == null ? '' : left > 0 ? ` · in ${left} day${left === 1 ? '' : 's'}` : ' · <b class="pc-due">review due now</b>'}</div>
+      ${from != null ? `<div class="pc-bar"><i style="width:${Math.round(span * 100)}%"></i></div><div class="pc-m">${pay}</div>` : ''}`;
+  }
+  const jul = new Date(new Date(today).getFullYear() + (new Date(today).getMonth() >= 6 ? 1 : 0), 6, 1).getTime();
+  const list = steps.map((s, i) => `<div class="pc-s ${i < at ? 'pc-done' : i === at ? 'pc-now' : i === at + 1 ? 'pc-next' : ''}"><span class="pc-d"></span><span class="pc-n">${esc(s.title)}${i === at ? ' <small>now</small>' : ''}</span><span class="pc-w">${day(s.from) != null ? df(day(s.from), true).replace(/^\d+ /, '') : esc(s.note || '')}</span><span class="pc-$">${s.rate != null ? money(s.rate) : '—'}</span></div>`).join('');
+  return `<div class="paycard${wide ? ' wide' : ''}">${wide ? `<div class="pc-who">${esc(u)}</div>` : ''}<div class="pc-main">${head}</div><div class="pc-list">${list}
+    <div class="pc-foot">Dates are the earliest each step can start. Each one depends on the review: ${esc(plan.measures || 'speed, initiative, accuracy and student feedback')}. Market review every July (next ${df(jul, true).replace(/^\d+ /, '')}), and a rate never goes down.</div></div></div>`;
+}
+
 // ---------- invoices ----------
 let inv = null;
 // Pay fortnights run in fixed two-week blocks counted from the payStart setting (a Monday).

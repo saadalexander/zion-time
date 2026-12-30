@@ -88,7 +88,7 @@ async function api(req, env, url, ctx) {
 
   if (p === '/api/config' && method === 'GET') {
     const [ppl, cats, sets, hid] = await env.DB.batch([
-      env.DB.prepare('SELECT name, rate, super, goal, archived, email, passcode_hash IS NOT NULL AS has_code FROM people ORDER BY rowid'),
+      env.DB.prepare('SELECT name, rate, super, goal, archived, email, pay_plan, passcode_hash IS NOT NULL AS has_code FROM people ORDER BY rowid'),
       manager ? env.DB.prepare('SELECT name, color, archived, owner, fee_week, fee_from, fee_super FROM categories ORDER BY sort, rowid')
         : env.DB.prepare('SELECT name, color, archived, owner, fee_week, fee_from, fee_super FROM categories WHERE owner IS NULL OR owner = ? ORDER BY sort, rowid').bind(me),
       env.DB.prepare('SELECT key, value FROM settings'),
@@ -98,7 +98,8 @@ async function api(req, env, url, ctx) {
     sets.results.forEach(r => { settings[r.key] = r.value; });
     const profiles = {};
     const people = manager ? ppl.results : ppl.results.filter(r => r.name === me);
-    people.forEach(r => { profiles[r.name] = { goal: r.goal ?? undefined, ...(manager ? { rate: r.rate ?? undefined, super: r.super ?? undefined, hasCode: !!r.has_code, email: r.email || '' } : {}) }; });
+    const plan = r => { try { return r.pay_plan ? { payPlan: JSON.parse(r.pay_plan), rate: r.rate ?? undefined } : {}; } catch { return {}; } }; // their own rate goes with it, so the card knows which step they're on
+    people.forEach(r => { profiles[r.name] = { goal: r.goal ?? undefined, ...plan(r), ...(manager ? { rate: r.rate ?? undefined, super: r.super ?? undefined, hasCode: !!r.has_code, email: r.email || '' } : {}) }; });
     const bank = manager ? await bankNotes(env) : undefined;
     const pick = (rows, archived) => rows.filter(r => !!r.archived === archived);
     return json({

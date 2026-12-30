@@ -8,7 +8,8 @@ CREATE TABLE IF NOT EXISTS people (
   invoice_details TEXT,                -- ABN, address, bank details shown on invoices
   email TEXT,                          -- for approval emails to this person
   tz_min INTEGER,                      -- minutes east of UTC, for times in emails
-  passcode_hash TEXT                   -- personal sign-in code (hashed)
+  passcode_hash TEXT,                  -- personal sign-in code (hashed)
+  pay_plan TEXT                        -- JSON: the steps and earliest dates for pay rises, from their contract
 );
 CREATE UNIQUE INDEX IF NOT EXISTS people_passcode ON people (passcode_hash);
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
